@@ -31,6 +31,24 @@ export const ordersApi = {
   },
 
   /**
+   * Fetch server-calculated cancellation policy tier & refundable minor units (BR-07, D-1).
+   */
+  async getCancellationPreview(id) {
+    return apiFetch(`/orders/${id}/cancellation-preview`);
+  },
+
+  /**
+   * Cancel an order using state-based idempotency (Step 14A).
+   * Passes expected_refund_amount_minor from preview to guard against tier boundary drift.
+   */
+  async cancelOrder(id, data = {}) {
+    return apiFetch(`/orders/${id}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  /**
    * List orders for the authenticated customer or admin.
    */
   async listOrders({ page = 1, limit = 20 } = {}) {

@@ -197,6 +197,16 @@ export const reservationsRepository = {
     return result.rows[0] || null;
   },
 
+  async findServiceSlotCapacity(serviceId, slot, client = db) {
+    const query = `
+      SELECT id, service_id, slot, capacity, reserved
+      FROM service_capacity
+      WHERE service_id = $1 AND slot = $2
+    `;
+    const result = await client.query(query, [serviceId, slot]);
+    return result.rows[0] || null;
+  },
+
   /**
    * Find an active reservation for an order item (idempotency check).
    */

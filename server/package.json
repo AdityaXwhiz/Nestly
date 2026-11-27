@@ -15,6 +15,7 @@
     "init": "node src/infrastructure/init.js",
     "search:reindex": "node src/infrastructure/opensearch/reindex.js",
     "seed:demo": "node src/infrastructure/seed/seedDemo.js",
+    "admin:create": "node scripts/createAdmin.js",
     "smoke": "node scripts/smoke.js",
     "chaos:check": "node scripts/chaosCheck.js",
     "verify:invariants": "node scripts/verifyInvariants.js",

@@ -77,8 +77,15 @@ export const dependencyUp = new promClient.Gauge({
 // --------------- Business Domain Counters ---------------
 export const ordersTotal = new promClient.Counter({
   name: 'nestly_orders_total',
-  help: 'Order lifecycle transitions (created, held, confirmed, failed)',
+  help: 'Order lifecycle transitions (created, held, confirmed, failed, cancelled)',
   labelNames: ['status'],
+  registers: [registry],
+});
+
+export const orderCancellationsTotal = new promClient.Counter({
+  name: 'nestly_order_cancellations_total',
+  help: 'Order cancellation outcomes',
+  labelNames: ['outcome'],
   registers: [registry],
 });
 
@@ -91,7 +98,7 @@ export const reservationsTotal = new promClient.Counter({
 
 export const paymentsTotal = new promClient.Counter({
   name: 'nestly_payments_total',
-  help: 'Payment transitions by status (created, processing, succeeded, failed, refunded, provider_unavailable)',
+  help: 'Payment transitions by status (created, processing, succeeded, failed, partially_refunded, refunded, provider_unavailable)',
   labelNames: ['status'],
   registers: [registry],
 });
@@ -119,6 +126,13 @@ export const sagaOutcomesTotal = new promClient.Counter({
 export const refundsIssuedTotal = new promClient.Counter({
   name: 'nestly_refunds_issued_total',
   help: 'Total refunds completed via payment provider',
+  registers: [registry],
+});
+
+export const refundsTotal = new promClient.Counter({
+  name: 'nestly_refunds_total',
+  help: 'Refund lifecycle transitions by status (pending, succeeded, failed)',
+  labelNames: ['status'],
   registers: [registry],
 });
 
@@ -214,16 +228,73 @@ export const sagasStaleNonTerminalCount = new promClient.Gauge({
   registers: [registry],
 });
 
+export const refundsStuckPendingCount = new promClient.Gauge({
+  name: 'nestly_refunds_stuck_pending_count',
+  help: 'Number of refunds stuck in PENDING beyond REFUND_STALE_SECONDS',
+  registers: [registry],
+});
+
+export const refundsStuckOldestAgeSeconds = new promClient.Gauge({
+  name: 'nestly_refunds_stuck_oldest_age_seconds',
+  help: 'Age in seconds of oldest pending refund beyond REFUND_STALE_SECONDS',
+  registers: [registry],
+});
+
+export const refundsFailedCount = new promClient.Gauge({
+  name: 'nestly_refunds_failed_count',
+  help: 'Number of refunds that have entered permanent FAILED status',
+  registers: [registry],
+});
+
+// --------------- Admin Moderation & Auth Suspension Metrics (Step 14B) ---------------
+export const adminModerationActionsTotal = new promClient.Counter({
+  name: 'nestly_admin_moderation_actions_total',
+  help: 'Total admin moderation & operational actions executed by outcome',
+  labelNames: ['action', 'outcome'],
+  registers: [registry],
+});
+
+export const authSuspendedRejectionsTotal = new promClient.Counter({
+  name: 'nestly_auth_suspended_rejections_total',
+  help: 'Total requests/logins rejected due to user status SUSPENDED',
+  labelNames: ['surface'],
+  registers: [registry],
+});
+
+// --------------- Reviews Metrics (Step 14C) ---------------
+export const reviewsTotal = new promClient.Counter({
+  name: 'nestly_reviews_total',
+  help: 'Total review lifecycle operations by action and outcome',
+  labelNames: ['action', 'outcome'],
+  registers: [registry],
+});
+
 // Pre-initialize bounded status/outcome label sets to 0 so dashboards & alerts have clean series on boot
 export function initializeBoundedSeries() {
-  for (const status of ['created', 'held', 'confirmed', 'failed']) {
+  for (const status of ['created', 'held', 'confirmed', 'failed', 'cancelled']) {
     ordersTotal.inc({ status }, 0);
+  }
+  for (const outcome of [
+    'cancelled_pending',
+    'cancelled_held',
+    'cancelled_confirmed_full',
+    'cancelled_confirmed_partial',
+    'cancelled_confirmed_zero',
+    'cancelled_admin',
+    'rejected_in_progress',
+    'rejected_not_cancellable',
+    'rejected_policy_changed',
+  ]) {
+    orderCancellationsTotal.inc({ outcome }, 0);
   }
   for (const outcome of ['held', 'confirmed', 'released', 'expired', 'conflict']) {
     reservationsTotal.inc({ outcome }, 0);
   }
-  for (const status of ['created', 'processing', 'succeeded', 'failed', 'refunded', 'provider_unavailable']) {
+  for (const status of ['created', 'processing', 'succeeded', 'failed', 'partially_refunded', 'refunded', 'provider_unavailable']) {
     paymentsTotal.inc({ status }, 0);
+  }
+  for (const status of ['pending', 'succeeded', 'failed']) {
+    refundsTotal.inc({ status }, 0);
   }
   for (const outcome of ['processed', 'duplicate', 'rejected_signature', 'rejected_stale']) {
     webhookEventsTotal.inc({ outcome }, 0);
@@ -236,6 +307,32 @@ export function initializeBoundedSeries() {
   }
   for (const target of ['properties', 'services']) {
     searchDegradedTotal.inc({ target }, 0);
+  }
+  for (const action of [
+    'USER_SUSPEND',
+    'USER_REACTIVATE',
+    'PROPERTY_SUSPEND',
+    'PROPERTY_REACTIVATE',
+    'SERVICE_SUSPEND',
+    'SERVICE_REACTIVATE',
+    'ORDER_CANCEL',
+    'REFUND_RETRY',
+    'ADMIN_BOOTSTRAP',
+    'REVIEW_HIDE',
+    'PACKAGE_CREATE',
+    'PACKAGE_UPDATE',
+  ]) {
+    for (const outcome of ['success', 'failed']) {
+      adminModerationActionsTotal.inc({ action, outcome }, 0);
+    }
+  }
+  for (const surface of ['login', 'token']) {
+    authSuspendedRejectionsTotal.inc({ surface }, 0);
+  }
+  for (const action of ['created', 'updated', 'deleted', 'hidden']) {
+    for (const outcome of ['success', 'rejected']) {
+      reviewsTotal.inc({ action, outcome }, 0);
+    }
   }
 }
 
@@ -272,12 +369,15 @@ export const metrics = {
   searchDegradedTotal,
   dependencyUp,
   ordersTotal,
+  orderCancellationsTotal,
   reservationsTotal,
   paymentsTotal,
   paymentIdempotencyReplaysTotal,
   webhookEventsTotal,
   sagaOutcomesTotal,
   refundsIssuedTotal,
+  refundsTotal,
+  reviewsTotal,
   workerMessagesReceivedTotal,
   workerConsumerFailuresTotal,
   workerConsumerDurationSeconds,
@@ -291,6 +391,9 @@ export const metrics = {
   paymentsStuckProcessingCount,
   paymentsStuckOldestAgeSeconds,
   sagasStaleNonTerminalCount,
+  refundsStuckPendingCount,
+  refundsStuckOldestAgeSeconds,
+  refundsFailedCount,
   registerDbPoolMetrics,
   resolveRouteTemplate,
   statusClass,

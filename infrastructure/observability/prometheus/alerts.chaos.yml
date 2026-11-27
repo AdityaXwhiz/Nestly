@@ -77,6 +77,22 @@ groups:
         annotations:
           summary: Stale non-terminal booking sagas detected
 
+      - alert: RefundsStuckPending
+        expr: max(nestly_refunds_stuck_pending_count) > 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: Refunds stuck in PENDING status
+
+      - alert: RefundsFailed
+        expr: max(nestly_refunds_failed_count) > 0
+        for: 5s
+        labels:
+          severity: critical
+        annotations:
+          summary: Permanently failed refund requires operator intervention
+
       - alert: RedisDependencyDown
         expr: max by (dependency) (nestly_dependency_up{dependency="redis"}) == 0
         for: 5s

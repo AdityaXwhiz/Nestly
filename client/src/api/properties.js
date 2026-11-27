@@ -11,6 +11,8 @@ export const propertiesApi = {
     if (query.location) params.set('location', query.location);
     if (query.min_capacity) params.set('min_capacity', String(query.min_capacity));
     if (query.max_price) params.set('max_price', String(query.max_price));
+    if (query.min_rating) params.set('min_rating', String(query.min_rating));
+    if (query.sort) params.set('sort', String(query.sort));
     if (query.amenities && query.amenities.length > 0) {
       params.set('amenities', Array.isArray(query.amenities) ? query.amenities.join(',') : query.amenities);
     }

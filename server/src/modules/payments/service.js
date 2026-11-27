@@ -18,7 +18,15 @@ import {
   paymentIdempotencyReplaysTotal,
   webhookEventsTotal,
   refundsIssuedTotal,
+  refundsTotal,
 } from '../../infrastructure/metrics/index.js';
+
+function isPermanentRefundError(err) {
+  if (!err) return false;
+  if (err.permanent === true) return true;
+  const code = Number(err.statusCode);
+  return Number.isInteger(code) && code >= 400 && code < 500 && code !== 408 && code !== 429;
+}
 
 export const paymentsService = {
   /**
@@ -89,8 +97,8 @@ export const paymentsService = {
         }
       }
 
-      // 2. Validate order
-      const order = await ordersService.getOrderInternal(orderId, tx);
+      // 2. Lock order row (Change #2: serializes with cancelOrder) & validate status
+      const order = await ordersService.getOrderForUpdate(orderId, tx);
 
       if (order.user_id !== userId) {
         throw new AppError('FORBIDDEN', 403, 'You do not own this order');
@@ -328,7 +336,7 @@ export const paymentsService = {
     }
 
     const eventStatus = data.status || (type === 'payment.succeeded' ? 'SUCCESS' : 'FAILED');
-    let refundNeeded = false;
+    let refundConfig = null;
     let isDuplicate = false;
     let processedOutcome = null;
 
@@ -354,7 +362,7 @@ export const paymentsService = {
         }
 
         // Check current payment status: if already in a terminal state, don't overwrite
-        if (['SUCCESS', 'REFUNDED', 'FAILED'].includes(payment.status)) {
+        if (['SUCCESS', 'PARTIALLY_REFUNDED', 'REFUNDED', 'FAILED'].includes(payment.status)) {
           logger.info({ paymentId: payment.id, status: payment.status }, 'Payment already in terminal state; ignoring transition');
           return;
         }
@@ -364,6 +372,50 @@ export const paymentsService = {
           : {};
 
         if (eventStatus === 'SUCCESS') {
+          // Change #1: Lock order row to check whether order became CANCELLING / CANCELLED before capture
+          const lockedOrder = await ordersService.findOrderForUpdateInternal(payment.order_id, tx);
+
+          if (lockedOrder && (lockedOrder.status === 'CANCELLING' || lockedOrder.status === 'CANCELLED')) {
+            logger.warn(
+              { paymentId: payment.id, orderId: lockedOrder.id, orderStatus: lockedOrder.status },
+              'Payment capture webhook arrived for cancelled/cancelling order; issuing full refund without modifying order status',
+            );
+
+            await paymentsRepository.updateStatusGuarded(
+              payment.id,
+              ['CREATED', 'PENDING', 'PROCESSING'],
+              'SUCCESS',
+              { providerReference: data.reference },
+              tx,
+            );
+
+            await outboxRepository.createEvent(
+              {
+                aggregateId: payment.id,
+                eventType: 'payment.refund_required',
+                payload: {
+                  paymentId: payment.id,
+                  orderId: payment.order_id,
+                  amountMinor: payment.amount_minor,
+                  currency: payment.currency,
+                  reason: 'ORDER_CANCELLED',
+                  ...originReqPayload,
+                },
+              },
+              tx,
+            );
+
+            refundConfig = {
+              paymentId: payment.id,
+              amountMinor: Number(payment.amount_minor),
+              reason: 'ORDER_CANCELLED_LATE_WEBHOOK',
+              idempotencyKey: `late_webhook_refund_${payment.id}`,
+              originRequestId: payment.origin_request_id || null,
+            };
+            processedOutcome = 'succeeded';
+            return;
+          }
+
           // Saga Hook: Transition saga to CONFIRMING (step 4)
           await ordersService.onPaymentSucceededBeforeConfirm(payment.order_id, tx);
 
@@ -409,14 +461,21 @@ export const paymentsService = {
                   orderId: payment.order_id,
                   amountMinor: payment.amount_minor,
                   currency: payment.currency,
-                  reason: confirmError.message,
+                  reason: 'CONFIRMATION_FAILED',
+                  details: confirmError.message,
                   ...originReqPayload,
                 },
               },
               tx,
             );
 
-            refundNeeded = true;
+            refundConfig = {
+              paymentId: payment.id,
+              amountMinor: Number(payment.amount_minor),
+              reason: 'CONFIRMATION_FAILED',
+              idempotencyKey: `auto_refund_${payment.id}`,
+              originRequestId: payment.origin_request_id || null,
+            };
             processedOutcome = 'succeeded';
           } else {
             // Confirm succeeded: complete booking
@@ -497,9 +556,9 @@ export const paymentsService = {
         }
       }
 
-      // 3. Post-commit: trigger refund if required (Change #2)
-      if (refundNeeded) {
-        await this.triggerRefund(payment).catch((err) => {
+      // 3. Post-commit: issue refund if required (BR-05 or late webhook after cancel)
+      if (refundConfig) {
+        await this.issueRefund({ ...refundConfig, throwOnFailure: true }).catch((err) => {
           logger.error({ paymentId: payment.id, err: err.message }, 'Async refund trigger failed; will be retried');
         });
       }
@@ -509,38 +568,215 @@ export const paymentsService = {
   },
 
   /**
-   * Execute refund after commit.
-   * Calls provider with an idempotency key derived from payment id.
-   * Sets REFUNDED only after provider confirms.
+   * Executes a persisted refund record against the provider (Step 14A).
+   * - Creates/reuses a refunds row keyed by idempotencyKey (with DB over-refund trigger guard).
+   * - Calls provider with idempotency key derived strictly from refund.id (`refund_<refund.id>`).
+   * - Updates refund -> SUCCEEDED and transitions payment to PARTIALLY_REFUNDED or REFUNDED.
+   * - Transient failure keeps refund PENDING for retry; permanent rejection or exhausted attempts sets FAILED.
    */
-  async triggerRefund(payment) {
-    const refundIdempotencyKey = `refund_${payment.id}`;
+  async issueRefund({
+    paymentId,
+    amountMinor,
+    reason,
+    idempotencyKey,
+    originRequestId = null,
+    maxAttempts = env.REFUND_MAX_ATTEMPTS,
+    throwOnFailure = false,
+  }) {
+    const reqId = originRequestId || getRequestId();
+
+    const { payment, refund, alreadyTerminal } = await withTx(async (tx) => {
+      const lockedPayment = await paymentsRepository.findByIdForUpdate(paymentId, tx);
+      if (!lockedPayment) {
+        throw new AppError('PAYMENT_NOT_FOUND', 404, 'Payment not found');
+      }
+
+      let row = await paymentsRepository.findRefundByIdempotencyKey(idempotencyKey, tx);
+      if (row) {
+        return {
+          payment: lockedPayment,
+          refund: row,
+          alreadyTerminal: row.status === 'SUCCEEDED' || row.status === 'FAILED',
+        };
+      }
+
+      if (!['SUCCESS', 'PARTIALLY_REFUNDED'].includes(lockedPayment.status)) {
+        throw new AppError(
+          'PAYMENT_NOT_REFUNDABLE',
+          409,
+          `Payment in status ${lockedPayment.status} cannot be refunded`,
+        );
+      }
+
+      row = await paymentsRepository.insertRefund(
+        {
+          paymentId: lockedPayment.id,
+          amountMinor: Number(amountMinor),
+          reason,
+          idempotencyKey,
+          originRequestId: reqId || lockedPayment.origin_request_id || null,
+        },
+        tx,
+      );
+
+      if (!row) {
+        row = await paymentsRepository.findRefundByIdempotencyKey(idempotencyKey, tx);
+      } else {
+        refundsTotal.inc({ status: 'pending' });
+      }
+
+      return {
+        payment: lockedPayment,
+        refund: row,
+        alreadyTerminal: row.status === 'SUCCEEDED' || row.status === 'FAILED',
+      };
+    });
+
+    if (alreadyTerminal) {
+      return {
+        status: refund.status,
+        refund,
+        payment,
+      };
+    }
+
+    return this.executePendingRefund(refund, payment, { maxAttempts, throwOnFailure });
+  },
+
+  /**
+   * Executes provider refund and finalizes DB state for an existing PENDING refund row.
+   */
+  async executePendingRefund(
+    refundRow,
+    paymentRow = null,
+    { maxAttempts = env.REFUND_MAX_ATTEMPTS, throwOnFailure = false } = {},
+  ) {
+    const payment = paymentRow || (await paymentsRepository.findById(refundRow.payment_id));
+    if (!payment) {
+      throw new AppError('PAYMENT_NOT_FOUND', 404, 'Payment not found for refund');
+    }
+
     const chargeRef = payment.provider_reference || `ch_${payment.id}`;
+    const providerKey = `refund_${refundRow.id}`;
 
-    const refund = await paymentProvider.refund({
-      chargeRef,
-      amount_minor: payment.amount_minor,
-      idempotencyKey: refundIdempotencyKey,
+    let providerResult;
+    try {
+      providerResult = await paymentProvider.refund({
+        chargeRef,
+        amount_minor: Number(refundRow.amount_minor),
+        idempotencyKey: providerKey,
+      });
+    } catch (err) {
+      const permanent = isPermanentRefundError(err);
+      const updatedRefund = await paymentsRepository.markRefundFailure({
+        refundId: refundRow.id,
+        errorMessage: err.message || 'Refund failed at provider',
+        permanent,
+        maxAttempts,
+      });
+
+      const finalRow = updatedRefund || (await paymentsRepository.findRefundById(refundRow.id));
+      if (finalRow?.status === 'FAILED') {
+        refundsTotal.inc({ status: 'failed' });
+        logger.error(
+          { refundId: finalRow.id, paymentId: payment.id, err: err.message },
+          'Refund failed permanently and entered FAILED state',
+        );
+      }
+
+      if (throwOnFailure) {
+        throw err;
+      }
+
+      return {
+        status: finalRow?.status || 'PENDING',
+        refund: finalRow,
+        payment,
+        error: err,
+      };
+    }
+
+    const { updatedRefund, updatedPayment } = await withTx(async (tx) => {
+      const lockedPay = await paymentsRepository.findByIdForUpdate(payment.id, tx);
+      const markedRefund = await paymentsRepository.markRefundSucceeded(
+        {
+          refundId: refundRow.id,
+          providerReference: providerResult.refund_reference,
+        },
+        tx,
+      );
+
+      if (!markedRefund) {
+        const currentRefund = await paymentsRepository.findRefundById(refundRow.id, tx);
+        return { updatedRefund: currentRefund, updatedPayment: lockedPay };
+      }
+
+      const succeededSum = BigInt(await paymentsRepository.sumSucceededRefundsByPaymentId(lockedPay.id, tx));
+      const payTotal = BigInt(lockedPay.amount_minor);
+      const nextStatus = succeededSum >= payTotal ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
+
+      const transitioned = await paymentsRepository.updateStatusGuarded(
+        lockedPay.id,
+        ['SUCCESS', 'PARTIALLY_REFUNDED'],
+        nextStatus,
+        {},
+        tx,
+      );
+
+      const effectiveOriginReqId =
+        refundRow.origin_request_id || lockedPay.origin_request_id || getRequestId();
+
+      await outboxRepository.createEvent(
+        {
+          aggregateId: lockedPay.id,
+          eventType: 'payment.refunded',
+          payload: {
+            paymentId: lockedPay.id,
+            refundId: markedRefund.id,
+            orderId: lockedPay.order_id,
+            refundReference: markedRefund.provider_reference,
+            amountMinor: Number(markedRefund.amount_minor),
+            totalRefundedMinor: Number(succeededSum),
+            currency: lockedPay.currency,
+            paymentStatus: nextStatus,
+            reason: markedRefund.reason,
+            ...(effectiveOriginReqId ? { origin_request_id: effectiveOriginReqId } : {}),
+          },
+        },
+        tx,
+      );
+
+      refundsTotal.inc({ status: 'succeeded' });
+      refundsIssuedTotal.inc();
+      paymentsTotal.inc({ status: nextStatus.toLowerCase() });
+
+      return {
+        updatedRefund: markedRefund,
+        updatedPayment: transitioned || lockedPay,
+      };
     });
 
-    // Guarded update to REFUNDED
-    await paymentsRepository.updateStatusGuarded(payment.id, ['SUCCESS'], 'REFUNDED');
-    refundsIssuedTotal.inc();
-    paymentsTotal.inc({ status: 'refunded' });
+    return {
+      status: 'SUCCEEDED',
+      refund: updatedRefund,
+      payment: updatedPayment,
+      refund_reference: updatedRefund?.provider_reference,
+    };
+  },
 
-    await outboxRepository.createEvent({
-      aggregateId: payment.id,
-      eventType: 'payment.refunded',
-      payload: {
-        paymentId: payment.id,
-        orderId: payment.order_id,
-        refundReference: refund.refund_reference,
-        amountMinor: payment.amount_minor,
-        ...(payment.origin_request_id ? { origin_request_id: payment.origin_request_id } : {}),
-      },
+  /**
+   * Automatic full refund path (BR-05), unified onto the refunds table.
+   */
+  async triggerRefund(payment, options = {}) {
+    return this.issueRefund({
+      paymentId: payment.id,
+      amountMinor: Number(payment.amount_minor),
+      reason: 'CONFIRMATION_FAILED',
+      idempotencyKey: `auto_refund_${payment.id}`,
+      originRequestId: payment.origin_request_id || null,
+      throwOnFailure: true,
+      ...options,
     });
-
-    return refund;
   },
 
   /**
@@ -597,19 +833,48 @@ export const paymentsService = {
   },
 
   /**
-   * Retry pending refunds for payments that are SUCCESS with a FAILED order (Change #2).
+   * Retry all pending refunds (cancellation & BR-05) and resume any CANCELLING order upon completion.
    */
-  async retryPendingRefunds() {
-    const pendingRefunds = await paymentsRepository.findPendingRefunds();
+  async retryPendingRefunds({ maxAttempts = env.REFUND_MAX_ATTEMPTS } = {}) {
+    // Ensure any legacy SUCCESS payment on a FAILED order has a pending refund row
+    const legacyPayments = await paymentsRepository.findPendingRefunds();
+    for (const payment of legacyPayments) {
+      await paymentsRepository.insertRefund({
+        paymentId: payment.id,
+        amountMinor: Number(payment.amount_minor),
+        reason: 'CONFIRMATION_FAILED',
+        idempotencyKey: `auto_refund_${payment.id}`,
+        originRequestId: payment.origin_request_id || null,
+      }).catch(() => {});
+    }
+
+    const pendingRows = await paymentsRepository.findPendingRefundRows(20);
     const results = [];
-    for (const payment of pendingRefunds) {
-      await runWithRequestContext({ originRequestId: payment.origin_request_id || null }, async () => {
+    for (const row of pendingRows) {
+      await runWithRequestContext({ originRequestId: row.origin_request_id || null }, async () => {
         try {
-          const res = await this.triggerRefund(payment);
-          results.push({ paymentId: payment.id, status: 'refunded', refund: res });
+          const res = await this.executePendingRefund(row, null, { maxAttempts, throwOnFailure: false });
+          if (res.status === 'SUCCEEDED') {
+            if (row.order_status === 'CANCELLING') {
+              await ordersService.completeCancellationAfterRefund(row.order_id).catch((finErr) => {
+                logger.error(
+                  { orderId: row.order_id, err: finErr.message },
+                  'Failed finalizing CANCELLING order after pending refund succeeded',
+                );
+              });
+            }
+            results.push({ paymentId: row.payment_id, refundId: row.id, status: 'refunded', refund: res.refund });
+          } else {
+            results.push({
+              paymentId: row.payment_id,
+              refundId: row.id,
+              status: res.status === 'FAILED' ? 'failed_permanently' : 'failed',
+              error: res.error?.message,
+            });
+          }
         } catch (err) {
-          logger.error({ paymentId: payment.id, err: err.message }, 'Retry pending refund failed');
-          results.push({ paymentId: payment.id, status: 'failed', error: err.message });
+          logger.error({ paymentId: row.payment_id, refundId: row.id, err: err.message }, 'Retry pending refund failed');
+          results.push({ paymentId: row.payment_id, refundId: row.id, status: 'failed', error: err.message });
         }
       });
     }
@@ -658,6 +923,82 @@ export const paymentsService = {
    */
   async findPaymentInternal(id, client = undefined) {
     return paymentsRepository.findById(id, client);
+  },
+
+  /**
+   * Admin manual retry for a permanently FAILED refund (Step 14B).
+   * Atomically transitions FAILED -> PENDING and writes audit log in one tx before calling provider.
+   */
+  async adminRetryFailedRefund(refundId, { actor, reason, requestId, auditWriter }) {
+    const { refund, payment } = await withTx(async (tx) => {
+      const existing = await paymentsRepository.findRefundByIdForUpdate(refundId, tx);
+      if (!existing) {
+        throw new AppError('REFUND_NOT_FOUND', 404, 'Refund not found');
+      }
+
+      if (existing.status !== 'FAILED') {
+        throw new AppError(
+          'REFUND_NOT_RETRYABLE',
+          409,
+          `Only FAILED refunds can be retried by admin (current: ${existing.status})`,
+        );
+      }
+
+      const requeued = await paymentsRepository.requeueFailedRefundForRetry(refundId, tx);
+      if (!requeued) {
+        throw new AppError('REFUND_NOT_RETRYABLE', 409, 'Refund state changed concurrently');
+      }
+
+      const parentPayment = await paymentsRepository.findById(existing.payment_id, tx);
+
+      if (auditWriter) {
+        await auditWriter(
+          {
+            actor,
+            action: 'REFUND_RETRY',
+            entity: 'REFUND',
+            entityId: requeued.id,
+            beforeState: {
+              status: existing.status,
+              attempts: existing.attempts,
+              last_error: existing.last_error,
+            },
+            afterState: {
+              status: requeued.status,
+              attempts: requeued.attempts,
+            },
+            reason,
+            requestId,
+            details: {
+              payment_id: existing.payment_id,
+              order_id: parentPayment?.order_id || null,
+              amount_minor: Number(existing.amount_minor),
+            },
+          },
+          tx,
+        );
+      }
+
+      return { refund: requeued, payment: parentPayment };
+    });
+
+    const execRes = await this.executePendingRefund(refund, payment, {
+      maxAttempts: Math.max(env.REFUND_MAX_ATTEMPTS, Number(refund.attempts || 0) + 1),
+      throwOnFailure: false,
+    });
+
+    if (execRes.status === 'SUCCEEDED' && payment?.order_id) {
+      const order = await ordersService.findOrderInternal(payment.order_id);
+      if (order?.status === 'CANCELLING') {
+        await ordersService.completeCancellationAfterRefund(order.id);
+      }
+    }
+
+    return {
+      refund: execRes.refund || refund,
+      payment: execRes.payment || payment,
+      execution_status: execRes.status,
+    };
   },
 
   /**
@@ -713,9 +1054,26 @@ export const paymentsService = {
     const payments = await paymentsRepository.findByOrderId(orderId, client);
     if (!payments || payments.length === 0) return null;
     const latest = payments[0];
+    const refunds = await paymentsRepository.findRefundsByPaymentId(latest.id, client);
+    const refundedAmountMinor = refunds
+      .filter((r) => r.status === 'SUCCEEDED')
+      .reduce((acc, r) => acc + Number(r.amount_minor), 0);
+
     return {
       id: latest.id,
       status: latest.status,
+      amount_minor: Number(latest.amount_minor),
+      currency: latest.currency,
+      refunded_amount_minor: refundedAmountMinor,
+      refunds,
     };
+  },
+
+  async findOrderPaymentsForUpdate(orderId, client) {
+    return paymentsRepository.findByOrderIdForUpdate(orderId, client);
+  },
+
+  async getRefundsByOrderId(orderId, client = undefined) {
+    return paymentsRepository.findRefundsByOrderId(orderId, client);
   },
 };

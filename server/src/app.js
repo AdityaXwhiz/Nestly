@@ -22,6 +22,10 @@ import availabilityRoutes from './modules/availability/routes.js';
 import ordersRoutes from './modules/orders/routes.js';
 import paymentsRoutes from './modules/payments/routes.js';
 import searchRoutes from './modules/search/routes.js';
+import adminRoutes from './modules/admin/routes.js';
+import reviewsRoutes from './modules/reviews/routes.js';
+import eventsRoutes from './modules/events/routes.js';
+import packagesRoutes from './modules/packages/routes.js';
 
 export function parseTrustProxy(val) {
   if (!val || val === 'false') return false;
@@ -110,6 +114,11 @@ if (env.NODE_ENV !== 'production') {
     res.json({ message: 'host pong' });
   });
 }
+
+app.use('/api/v1/admin', adminRoutes);
+app.use('/api/v1/reviews', reviewsRoutes);
+app.use('/api/v1/events', eventsRoutes);
+app.use('/api/v1/packages', packagesRoutes);
 
 // --------------- 404 handler ---------------
 app.use((_req, _res, next) => {

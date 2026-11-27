@@ -7,6 +7,7 @@
     "chaos:check": "node server/scripts/chaosCheck.js",
     "verify:invariants": "node server/scripts/verifyInvariants.js",
     "loadtest:seed": "node server/scripts/seedLoadTest.js",
-    "loadtest:run": "node server/scripts/runLoadTest.js"
+    "loadtest:run": "node server/scripts/runLoadTest.js",
+    "admin:create": "node server/scripts/createAdmin.js"
   }
 }

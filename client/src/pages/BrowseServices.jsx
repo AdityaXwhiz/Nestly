@@ -1,7 +1,9 @@
+import { useId } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import { servicesApi } from '../api/services.js';
 import { Card } from '../components/common/Card.jsx';
+import { Select } from '../components/common/Select.jsx';
 import { Badge } from '../components/common/Badge.jsx';
 import { Spinner } from '../components/common/Spinner.jsx';
 import { ErrorMessage } from '../components/common/ErrorMessage.jsx';
@@ -22,26 +24,37 @@ const CATEGORIES = [
 export function BrowseServices() {
   const [searchParams, setSearchParams] = useSearchParams();
   const currentCategory = searchParams.get('category') || '';
+  const currentMinRating = searchParams.get('min_rating') || '';
+  const currentSort = searchParams.get('sort') || '';
   const currentPage = Number(searchParams.get('page') || '1');
 
-  const handleSelectCategory = (categoryId) => {
+  const minRatingSelectId = useId();
+  const sortSelectId = useId();
+
+  const updateFilterParam = (key, value) => {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
-      if (categoryId) {
-        next.set('category', categoryId);
+      if (value) {
+        next.set(key, value);
       } else {
-        next.delete('category');
+        next.delete(key);
       }
       next.delete('page');
       return next;
     });
   };
 
+  const handleSelectCategory = (categoryId) => {
+    updateFilterParam('category', categoryId);
+  };
+
   const { data, isLoading, isError, error } = useQuery({
-    queryKey: ['services', { category: currentCategory, page: currentPage }],
+    queryKey: ['services', { category: currentCategory, min_rating: currentMinRating, sort: currentSort, page: currentPage }],
     queryFn: () =>
       servicesApi.searchServices({
         category: currentCategory || undefined,
+        min_rating: currentMinRating ? Number(currentMinRating) : undefined,
+        sort: currentSort || undefined,
         page: currentPage,
         limit: 18,
       }),
@@ -72,6 +85,45 @@ export function BrowseServices() {
           </button>
         ))}
       </nav>
+
+      <div
+        style={{
+          display: 'flex',
+          gap: 'var(--space-4)',
+          flexWrap: 'wrap',
+          marginBottom: 'var(--space-4)',
+        }}
+      >
+        <div style={{ minWidth: '180px' }}>
+          <Select
+            id={minRatingSelectId}
+            label="Minimum Rating"
+            value={currentMinRating}
+            onChange={(e) => updateFilterParam('min_rating', e.target.value)}
+            options={[
+              { value: '', label: 'Any rating' },
+              { value: '4', label: '4+ stars' },
+              { value: '3', label: '3+ stars' },
+              { value: '2', label: '2+ stars' },
+            ]}
+          />
+        </div>
+        <div style={{ minWidth: '180px' }}>
+          <Select
+            id={sortSelectId}
+            label="Sort By"
+            value={currentSort}
+            onChange={(e) => updateFilterParam('sort', e.target.value)}
+            options={[
+              { value: '', label: 'Featured' },
+              { value: 'rating', label: 'Highest Rated' },
+              { value: 'price_asc', label: 'Price: Low to High' },
+              { value: 'price_desc', label: 'Price: High to Low' },
+              { value: 'newest', label: 'Newest' },
+            ]}
+          />
+        </div>
+      </div>
 
       {/* Services Grid */}
       <section aria-label="Services List">
@@ -113,6 +165,14 @@ export function BrowseServices() {
                   <h2 className="service-card-title">{service.title}</h2>
                   <Badge variant="accent">{service.category}</Badge>
                 </div>
+
+                {Number(service.rating_count) > 0 && (
+                  <div style={{ marginBottom: 'var(--space-2)' }}>
+                    <Badge variant="neutral">
+                      ★ {Number(service.rating_avg || 0).toFixed(1)} ({service.rating_count})
+                    </Badge>
+                  </div>
+                )}
 
                 <p className="service-card-desc">{service.description}</p>
 

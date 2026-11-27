@@ -1,7 +1,10 @@
 import { ordersRepository } from './repository.js';
 import { sagaOrchestrator } from './saga.js';
+import { evaluateCancellationPolicy } from './cancellationPolicy.js';
 import { propertiesService } from '../properties/service.js';
 import { servicesService } from '../services/service.js';
+import { eventsService } from '../events/service.js';
+import { packagesService } from '../packages/service.js';
 import { reservationsService } from '../reservations/service.js';
 import { paymentsService } from '../payments/service.js';
 import { withTx } from '../../infrastructure/postgres.js';
@@ -22,6 +25,36 @@ export const ordersService = {
       throw new AppError('FORBIDDEN', 403, 'Only customers may create orders');
     }
 
+    // 0. Verify saved event ownership if event_id is supplied
+    if (data.event_id) {
+      await eventsService.getEventForOrder(data.event_id, user);
+    }
+
+    // Expand optional package_id directly from PostgreSQL (throws 422 ITEM_INVALID if missing/inactive)
+    const serviceSpecs = [];
+    if (data.package_id) {
+      const expanded = await packagesService.expandPackageForOrder(data.package_id);
+      for (const pkgItem of expanded.items) {
+        serviceSpecs.push({
+          service_id: pkgItem.service_id,
+          quantity: pkgItem.quantity,
+          slot: data.package_service_slots?.[pkgItem.service_id] || null,
+          fromPackage: true,
+        });
+      }
+    }
+
+    if (data.services && data.services.length > 0) {
+      for (const s of data.services) {
+        serviceSpecs.push({
+          service_id: s.service_id,
+          quantity: s.quantity,
+          slot: s.slot || null,
+          fromPackage: false,
+        });
+      }
+    }
+
     const issues = [];
     let property = null;
 
@@ -29,53 +62,104 @@ export const ordersService = {
     if (data.property_id) {
       try {
         property = await propertiesService.getPropertyById(data.property_id, { bypassCache: true });
-        // getPropertyById already filters for ACTIVE; if we reach here, it's active
         if (data.guest_count > property.capacity) {
           issues.push({
             resource_type: 'PROPERTY',
             resource_id: data.property_id,
-            message: `guest_count (${data.guest_count}) exceeds property capacity (${property.capacity})`,
+            title: property.title,
+            message: `Property "${property.title}": guest_count (${data.guest_count}) exceeds property capacity (${property.capacity})`,
           });
         }
       } catch (err) {
+        const rawProp = await propertiesService.findPropertyInternal(data.property_id).catch(() => null);
         issues.push({
           resource_type: 'PROPERTY',
           resource_id: data.property_id,
-          message: err.message || 'Property not found or not active',
+          ...(rawProp ? { title: rawProp.title } : {}),
+          message: rawProp
+            ? `Property "${rawProp.title}" is ${rawProp.status.toLowerCase()} and unavailable`
+            : err.message || 'Property not found or not active',
         });
       }
     }
 
-    // 2. Validate services
-    const serviceMap = new Map();
-    if (data.services && data.services.length > 0) {
-      for (const item of data.services) {
-        try {
-          const service = await servicesService.getServiceById(item.service_id, { bypassCache: true });
-          // getServiceById already filters for ACTIVE; if we reach here, it's active
-          if (service.kind === 'capacity' && !item.slot) {
+    // 2. Validate expanded package services and explicit service lines (from PostgreSQL)
+    const validatedServiceLines = [];
+    const seenServiceSlotKeys = new Set();
+
+    for (const item of serviceSpecs) {
+      try {
+        const service = await servicesService.getServiceById(item.service_id, { bypassCache: true });
+
+        let resolvedSlot = item.slot || null;
+        if (service.kind === 'capacity') {
+          if (!resolvedSlot && item.fromPackage) {
+            resolvedSlot = data.during.start.slice(0, 10);
+          }
+          if (!resolvedSlot) {
             issues.push({
               resource_type: 'SERVICE',
               resource_id: item.service_id,
-              message: 'Slot identifier is required for capacity-based service',
+              title: service.title,
+              message: `Slot identifier is required for capacity-based service "${service.title}"`,
             });
+          } else {
+            if (service.capacity && item.quantity > service.capacity) {
+              issues.push({
+                resource_type: 'SERVICE',
+                resource_id: item.service_id,
+                title: service.title,
+                message: `Service "${service.title}" requested quantity (${item.quantity}) exceeds capacity (${service.capacity})`,
+              });
+            } else if (item.fromPackage) {
+              const capRow = await reservationsService.getServiceSlotAvailability(service.id, resolvedSlot);
+              if (capRow && Number(capRow.reserved) + item.quantity > Number(capRow.capacity)) {
+                const remaining = Math.max(0, Number(capRow.capacity) - Number(capRow.reserved));
+                issues.push({
+                  resource_type: 'SERVICE',
+                  resource_id: service.id,
+                  title: service.title,
+                  message: `Service "${service.title}" is full for slot ${resolvedSlot} (remaining capacity: ${remaining})`,
+                });
+              }
+            }
           }
-          serviceMap.set(item.service_id, service);
-        } catch (err) {
+        }
+
+        const dedupeKey = `${service.id}:${resolvedSlot || ''}`;
+        if (seenServiceSlotKeys.has(dedupeKey)) {
           issues.push({
             resource_type: 'SERVICE',
-            resource_id: item.service_id,
-            message: err.message || 'Service not found or not active',
+            resource_id: service.id,
+            title: service.title,
+            message: `Duplicate service line for "${service.title}"${resolvedSlot ? ` on slot ${resolvedSlot}` : ''}`,
           });
         }
+        seenServiceSlotKeys.add(dedupeKey);
+
+        validatedServiceLines.push({
+          service,
+          quantity: item.quantity,
+          slot: resolvedSlot,
+        });
+      } catch (err) {
+        const rawSvc = await servicesService.findServiceInternal(item.service_id).catch(() => null);
+        issues.push({
+          resource_type: 'SERVICE',
+          resource_id: item.service_id,
+          ...(rawSvc ? { title: rawSvc.title } : {}),
+          message: rawSvc
+            ? `Service "${rawSvc.title}" is ${rawSvc.status.toLowerCase()} and unavailable`
+            : err.message || 'Service not found or not active',
+        });
       }
     }
 
     // 3. Verify single uniform currency across all items
     const allCurrencies = [];
     if (property) allCurrencies.push(property.currency);
-    for (const svc of serviceMap.values()) {
-      allCurrencies.push(svc.currency);
+    for (const line of validatedServiceLines) {
+      allCurrencies.push(line.service.currency);
     }
     if (new Set(allCurrencies).size > 1) {
       issues.push({
@@ -108,16 +192,15 @@ export const ordersService = {
       });
     }
 
-    for (const s of data.services) {
-      const service = serviceMap.get(s.service_id);
+    for (const line of validatedServiceLines) {
       items.push({
         resource_type: 'SERVICE',
-        resource_id: service.id,
-        quantity: s.quantity,
-        unit_price_minor: service.price_minor,
-        currency: service.currency,
-        title: service.title,
-        slot: s.slot || null,
+        resource_id: line.service.id,
+        quantity: line.quantity,
+        unit_price_minor: line.service.price_minor,
+        currency: line.service.currency,
+        title: line.service.title,
+        slot: line.slot || null,
         pricing_unit: 'PER_UNIT',
       });
     }
@@ -139,6 +222,8 @@ export const ordersService = {
           currency,
           during: duringRange,
           guestCount: data.guest_count,
+          eventId: data.event_id || null,
+          packageId: data.package_id || null,
           items,
         },
         tx,
@@ -170,6 +255,23 @@ export const ordersService = {
     }
 
     const items = await ordersRepository.findItemsByOrderId(order.id);
+    let enrichedItems = items;
+    if (order.status === 'CONFIRMED' && items.length > 0 && user?.role === 'CUSTOMER') {
+      try {
+        const { reviewsService } = await import('../reviews/service.js');
+        const reviewsMap = await reviewsService.getOwnerReviewsByOrderItemIds(
+          order.user_id,
+          items.map((item) => item.id),
+        );
+        enrichedItems = items.map((item) => ({
+          ...item,
+          review: reviewsMap.get(item.id) || null,
+        }));
+      } catch {
+        // Ignore if reviews lookup unavailable
+      }
+    }
+
     let payment = null;
     try {
       payment = await paymentsService.getLatestPaymentForOrder(order.id);
@@ -179,7 +281,7 @@ export const ordersService = {
 
     return {
       ...order,
-      items,
+      items: enrichedItems,
       payment,
       server_time: new Date().toISOString(),
     };
@@ -187,17 +289,21 @@ export const ordersService = {
 
   /**
    * List orders paginated, newest first.
-   * CUSTOMER sees own orders only; ADMIN sees all orders.
+   * CUSTOMER sees own orders only; ADMIN sees all orders and can filter by status/date range.
    */
   async listOrders(query = {}, user) {
     const page = Number(query.page || 1);
     const limit = Math.min(Number(query.limit || 20), 50);
     const offset = (page - 1) * limit;
 
-    const filterUserId = user.role === 'ADMIN' ? null : user.id;
+    const isAdmin = user.role === 'ADMIN';
+    const filterUserId = isAdmin ? null : user.id;
 
     const { orders, total } = await ordersRepository.listOrders({
       userId: filterUserId,
+      status: isAdmin ? query.status || null : null,
+      from: isAdmin ? query.from || null : null,
+      to: isAdmin ? query.to || null : null,
       limit,
       offset,
     });
@@ -215,6 +321,7 @@ export const ordersService = {
           ...o,
           items,
           payment,
+          refunds: payment?.refunds || [],
         };
       }),
     );
@@ -237,6 +344,53 @@ export const ordersService = {
    */
   async holdOrder(id, user) {
     return sagaOrchestrator.executeHold(id, user);
+  },
+
+  /**
+   * Server-calculated cancellation preview (BR-07, D-1). Client never computes refunds.
+   */
+  async getCancellationPreview(id, user, { now = new Date() } = {}) {
+    const order = await ordersRepository.findById(id);
+    if (!order) {
+      throw new AppError('ORDER_NOT_FOUND', 404, 'Order not found');
+    }
+
+    if (order.user_id !== user.id && user.role !== 'ADMIN') {
+      throw new AppError('FORBIDDEN', 403, 'You do not have permission to view cancellation preview for this order');
+    }
+
+    const preview = evaluateCancellationPolicy({
+      order,
+      userRole: user.role,
+      now,
+    });
+
+    if (order.status === 'HELD') {
+      const payment = await paymentsService.getLatestPaymentForOrder(order.id).catch(() => null);
+      if (payment && ['CREATED', 'PENDING', 'PROCESSING'].includes(payment.status)) {
+        return {
+          ...preview,
+          cancellable: false,
+          reason_code: 'PAYMENT_IN_PROGRESS',
+        };
+      }
+    }
+
+    return preview;
+  },
+
+  /**
+   * Cancel an order using state-based idempotency and forward-only Saga orchestration.
+   */
+  async cancelOrder(id, user, options = {}) {
+    return sagaOrchestrator.executeCancel(id, user, options);
+  },
+
+  /**
+   * Resumes finalization of a CANCELLING order once a pending refund succeeds.
+   */
+  async completeCancellationAfterRefund(orderId) {
+    return sagaOrchestrator.driveCancellationForward(orderId);
   },
 
   // ------------------ Saga Hooks for Payments Module (Change #6) ------------------
@@ -277,6 +431,28 @@ export const ordersService = {
   },
 
   /**
+   * Locking order lookup (SELECT ... FOR UPDATE) for payment & cancellation concurrency serialization (Change #2).
+   */
+  async getOrderForUpdate(id, client) {
+    const order = await ordersRepository.findByIdForUpdate(id, client);
+    if (!order) {
+      throw new AppError('ORDER_NOT_FOUND', 404, 'Order not found');
+    }
+    const items = await ordersRepository.findItemsByOrderId(order.id, client);
+    return {
+      ...order,
+      items,
+    };
+  },
+
+  /**
+   * Non-throwing locking order lookup for webhook late-capture protection (Change #1).
+   */
+  async findOrderForUpdateInternal(id, client) {
+    return ordersRepository.findByIdForUpdate(id, client);
+  },
+
+  /**
    * Non-throwing internal lookup for async consumers (returns null if missing, Change #6).
    */
   async findOrderInternal(id, client = undefined) {
@@ -300,5 +476,12 @@ export const ordersService = {
       ordersTotal.inc({ status: toStatus.toLowerCase() });
     }
     return updated;
+  },
+
+  /**
+   * Read an order item and lock its parent order row across module boundaries for review checks.
+   */
+  async getOrderItemForReview(orderItemId, client = undefined) {
+    return ordersRepository.findOrderItemWithOrderForReview(orderItemId, client);
   },
 };

@@ -141,4 +141,8 @@ export const listServicesQuerySchema = z.object({
     .optional()
     .transform((val) => (val ? parseInt(val, 10) : undefined))
     .pipe(z.number().int().nonnegative().optional()),
+  min_rating: z.coerce.number().min(1).max(5).optional(),
+  sort: z
+    .enum(['relevance', 'newest', 'rating', 'rating_desc', 'rating_asc', 'price_asc', 'price_desc'])
+    .optional(),
 });

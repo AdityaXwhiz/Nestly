@@ -33,6 +33,7 @@ export const fakeMailer = {
       userId: notification.user_id,
       eventId: notification.event_id,
       eventType: notification.event_type,
+      payload: notification.payload,
       sentAt: new Date().toISOString(),
     });
     return { delivered: true };
@@ -54,9 +55,11 @@ export function clearNotificationAfterInsertHook() {
 
 const SUPPORTED_NOTIFICATION_EVENTS = new Set([
   'order.confirmed',
+  'order.cancelled',
   'payment.failed',
   'payment.refund_required',
   'payment.refunded',
+  'review.created',
 ]);
 
 export const notificationsService = {
@@ -81,7 +84,7 @@ export const notificationsService = {
 
     const recipients = new Map(); // userId -> notification payload
 
-    if (eventType === 'order.confirmed') {
+    if (eventType === 'order.confirmed' || eventType === 'order.cancelled') {
       const orderId = payload.orderId || aggregateId;
       const order = await ordersService.findOrderInternal(orderId);
       if (!order) {
@@ -92,6 +95,16 @@ export const notificationsService = {
         return { status: 'ignored_missing_entity', sentCount: 0 };
       }
 
+      const isCancelled = eventType === 'order.cancelled';
+      const cancelMeta = isCancelled
+        ? {
+            cancellationReason: payload.reason || order.cancellation_reason || 'CUSTOMER',
+            cancellationTier: payload.tier || order.cancellation_tier || null,
+            refundableAmountMinor: payload.refundableAmountMinor ?? null,
+            refundPercentage: payload.refundPercentage ?? null,
+          }
+        : {};
+
       // 1. Customer notification
       recipients.set(order.user_id, {
         orderId: order.id,
@@ -99,6 +112,12 @@ export const notificationsService = {
         totalAmountMinor: order.total_amount_minor,
         currency: order.currency,
         during: order.during,
+        ...(isCancelled
+          ? {
+              ...cancelMeta,
+              message: `Order ${order.id} has been cancelled (${cancelMeta.cancellationTier || 'policy applied'}).`,
+            }
+          : {}),
       });
 
       // 2. Host & Service Provider notifications
@@ -114,6 +133,12 @@ export const notificationsService = {
               resourceId: property.id,
               title: item.title,
               during: order.during,
+              ...(isCancelled
+                ? {
+                    cancellationReason: cancelMeta.cancellationReason,
+                    message: `Order ${order.id} for property "${item.title}" has been cancelled.`,
+                  }
+                : {}),
             });
           }
         } else if (item.resource_type === 'SERVICE') {
@@ -129,6 +154,12 @@ export const notificationsService = {
               quantity: item.quantity,
               slot: item.slot,
               during: order.during,
+              ...(isCancelled
+                ? {
+                    cancellationReason: cancelMeta.cancellationReason,
+                    message: `Order ${order.id} booking for service "${item.title}" has been cancelled.`,
+                  }
+                : {}),
             });
           }
         }
@@ -151,12 +182,65 @@ export const notificationsService = {
         return { status: 'ignored_missing_entity', sentCount: 0 };
       }
 
+      const currency = payment?.currency || payload.currency || order.currency;
+      const amountMinor = payload.refundAmountMinor ?? payment?.amount_minor ?? payload.amountMinor;
+      let extraPayload = {};
+
+      if (eventType === 'payment.refunded') {
+        const reason = payload.reason || null;
+        const isConfirmationFailure = reason === 'CONFIRMATION_FAILED';
+        extraPayload = {
+          refundId: payload.refundId || null,
+          refundAmountMinor: amountMinor,
+          refundedTotalMinor: payload.refundedTotalMinor ?? null,
+          reason,
+          message: isConfirmationFailure
+            ? `Your payment of ${amountMinor} ${currency} for order ${order.id} has been refunded because confirmation failed.`
+            : `Your cancellation refund of ${amountMinor} ${currency} for order ${order.id} has been processed.`,
+        };
+      }
+
       recipients.set(order.user_id, {
         orderId: order.id,
         paymentId: payment?.id || paymentId,
         recipientRole: 'CUSTOMER',
         amountMinor: payment?.amount_minor || payload.amountMinor,
-        currency: payment?.currency || payload.currency || order.currency,
+        currency,
+        ...extraPayload,
+      });
+    } else if (eventType === 'review.created') {
+      const resourceType = payload.resourceType;
+      const resourceId = payload.resourceId;
+      let ownerUserId = null;
+      let recipientRole = null;
+
+      if (resourceType === 'PROPERTY' && resourceId) {
+        const property = await propertiesService.findPropertyInternal(resourceId);
+        ownerUserId = property?.host_id || null;
+        recipientRole = 'HOST';
+      } else if (resourceType === 'SERVICE' && resourceId) {
+        ownerUserId = await servicesService.resolveServiceOwnerUserId(resourceId);
+        recipientRole = 'PROVIDER';
+      }
+
+      if (!ownerUserId) {
+        logger.warn(
+          { eventId, eventType, resourceType, resourceId },
+          'Notification worker: listing owner not found for review; logging and acking',
+        );
+        return { status: 'ignored_missing_entity', sentCount: 0 };
+      }
+
+      const reviewerFirstName = payload.reviewerFirstName || 'Verified Guest';
+      recipients.set(ownerUserId, {
+        reviewId: payload.reviewId || aggregateId,
+        resourceType,
+        resourceId,
+        resourceTitle: payload.resourceTitle || 'Listing',
+        rating: payload.rating,
+        reviewerFirstName,
+        recipientRole,
+        message: `${reviewerFirstName} left a ${payload.rating}-star review for "${payload.resourceTitle || 'your listing'}".`,
       });
     }
 

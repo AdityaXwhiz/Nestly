@@ -29,6 +29,8 @@ export function BrowseProperties() {
   const urlLocation = searchParams.get('location') || '';
   const urlMinCapacity = searchParams.get('min_capacity') || '';
   const urlMaxPrice = searchParams.get('max_price') || '';
+  const urlMinRating = searchParams.get('min_rating') || '';
+  const urlSort = searchParams.get('sort') || '';
   const urlAmenities = searchParams.get('amenities') || '';
   const urlPage = Number(searchParams.get('page') || '1');
 
@@ -99,6 +101,8 @@ export function BrowseProperties() {
         location: urlLocation,
         min_capacity: urlMinCapacity,
         max_price: urlMaxPrice,
+        min_rating: urlMinRating,
+        sort: urlSort,
         amenities: urlAmenities,
         page: urlPage,
       },
@@ -109,6 +113,8 @@ export function BrowseProperties() {
         location: urlLocation || undefined,
         min_capacity: urlMinCapacity ? Number(urlMinCapacity) : undefined,
         max_price: urlMaxPrice ? Number(urlMaxPrice) : undefined,
+        min_rating: urlMinRating ? Number(urlMinRating) : undefined,
+        sort: urlSort || undefined,
         amenities: selectedAmenities.length > 0 ? selectedAmenities : undefined,
         page: urlPage,
         limit: 12,
@@ -137,6 +143,8 @@ export function BrowseProperties() {
   const locationInputId = useId();
   const capacitySelectId = useId();
   const priceSelectId = useId();
+  const ratingSelectId = useId();
+  const sortSelectId = useId();
 
   return (
     <div className="browse-page">
@@ -158,7 +166,7 @@ export function BrowseProperties() {
         <aside className="filter-sidebar" aria-label="Filters">
           <div className="filter-sidebar-header">
             <h2 className="filter-sidebar-title">Filters</h2>
-            {(urlQ || urlLocation || urlMinCapacity || urlMaxPrice || urlAmenities) && (
+            {(urlQ || urlLocation || urlMinCapacity || urlMaxPrice || urlMinRating || urlSort || urlAmenities) && (
               <button
                 type="button"
                 className="clear-filters-btn"
@@ -223,6 +231,37 @@ export function BrowseProperties() {
             />
           </div>
 
+          <div className="filter-group">
+            <Select
+              id={ratingSelectId}
+              label="Minimum Rating"
+              value={urlMinRating}
+              onChange={(e) => updateParam('min_rating', e.target.value)}
+              options={[
+                { value: '', label: 'Any rating' },
+                { value: '4', label: '4+ stars' },
+                { value: '3', label: '3+ stars' },
+                { value: '2', label: '2+ stars' },
+              ]}
+            />
+          </div>
+
+          <div className="filter-group">
+            <Select
+              id={sortSelectId}
+              label="Sort By"
+              value={urlSort}
+              onChange={(e) => updateParam('sort', e.target.value)}
+              options={[
+                { value: '', label: 'Featured' },
+                { value: 'rating', label: 'Highest Rated' },
+                { value: 'price_asc', label: 'Price: Low to High' },
+                { value: 'price_desc', label: 'Price: High to Low' },
+                { value: 'newest', label: 'Newest' },
+              ]}
+            />
+          </div>
+
           <fieldset className="filter-group" style={{ border: 'none', padding: 0, margin: 0 }}>
             <legend className="filter-group-legend" style={{ marginBottom: 'var(--space-2)' }}>
               Amenities
@@ -273,7 +312,7 @@ export function BrowseProperties() {
               title="No properties found"
               description="No properties match your current filters. Try relaxing your search criteria or clearing filters."
             >
-              {(urlQ || urlLocation || urlMinCapacity || urlMaxPrice || urlAmenities) && (
+              {(urlQ || urlLocation || urlMinCapacity || urlMaxPrice || urlMinRating || urlSort || urlAmenities) && (
                 <Button variant="outline" onClick={handleClearFilters} style={{ marginTop: 'var(--space-4)' }}>
                   Clear all filters
                 </Button>
@@ -324,6 +363,11 @@ export function BrowseProperties() {
 
                         <div className="property-card-badges">
                           <Badge variant="default">{property.capacity} guests</Badge>
+                          {Number(property.rating_count) > 0 && (
+                            <Badge variant="accent">
+                              ★ {Number(property.rating_avg || 0).toFixed(1)} ({property.rating_count})
+                            </Badge>
+                          )}
                           {property.amenities?.slice(0, 3).map((amenity) => (
                             <Badge key={amenity} variant="neutral">
                               {amenity.replace('_', ' ')}

@@ -197,7 +197,7 @@ describe('Step 13C: Invariant Checker & Mock Provider Stats Suite', () => {
     });
 
     assert.equal(report.allPassed, true, JSON.stringify(report.results.filter((r) => !r.passed)));
-    assert.equal(report.results.length, 11);
+    assert.equal(report.results.length, 19);
   });
 
   it('detects and reports failing rules accurately across structural and async invariants', async () => {

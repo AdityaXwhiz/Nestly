@@ -36,4 +36,22 @@ export const ordersController = {
       next(err);
     }
   },
+
+  async getCancellationPreview(req, res, next) {
+    try {
+      const preview = await ordersService.getCancellationPreview(req.params.id, req.user);
+      res.status(200).json(preview);
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async cancelOrder(req, res, next) {
+    try {
+      const result = await ordersService.cancelOrder(req.params.id, req.user, req.body || {});
+      res.status(result.httpStatus || 200).json(result.body);
+    } catch (err) {
+      next(err);
+    }
+  },
 };

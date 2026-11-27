@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { servicesController } from './controller.js';
+import { reviewsController } from '../reviews/controller.js';
+import { listReviewsQuerySchema } from '../reviews/validation.js';
 import { authN } from '../../middleware/authN.js';
 import { authZ } from '../../middleware/authZ.js';
 import { validate } from '../../middleware/validate.js';
@@ -31,6 +33,12 @@ router.get(
   '/:id',
   validate({ params: serviceIdParamSchema }),
   servicesController.getService,
+);
+
+router.get(
+  '/:id/reviews',
+  validate({ params: serviceIdParamSchema, query: listReviewsQuerySchema }),
+  reviewsController.listServiceReviews,
 );
 
 // Protected routes

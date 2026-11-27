@@ -9,15 +9,25 @@ export function escapeLikePattern(str) {
 
 export const propertiesRepository = {
   async createProperty(
-    { hostId, title, description, location, capacity, pricingMinor, currency, status },
+    {
+      hostId,
+      title,
+      description,
+      location,
+      capacity,
+      pricingMinor,
+      currency,
+      status,
+      supportedEventTypes = [],
+    },
     client = db,
   ) {
     const query = `
       INSERT INTO properties (
-        host_id, title, description, location, capacity, pricing_minor, currency, status
+        host_id, title, description, location, capacity, pricing_minor, currency, status, supported_event_types
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-      RETURNING id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text[])
+      RETURNING id, host_id, title, description, location, capacity, pricing_minor, currency, status, suspension_reason, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
     `;
     const result = await client.query(query, [
       hostId,
@@ -28,6 +38,7 @@ export const propertiesRepository = {
       pricingMinor,
       currency || 'INR',
       status || 'ACTIVE',
+      supportedEventTypes,
     ]);
     return result.rows[0];
   },
@@ -45,6 +56,7 @@ export const propertiesRepository = {
       pricing_minor: 'pricing_minor',
       currency: 'currency',
       status: 'status',
+      supported_event_types: 'supported_event_types',
     };
 
     for (const [key, col] of Object.entries(columnMap)) {
@@ -66,10 +78,36 @@ export const propertiesRepository = {
       UPDATE properties
       SET ${setClauses.join(', ')}
       WHERE id = $${paramIndex}
-      RETURNING id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
+      RETURNING id, host_id, title, description, location, capacity, pricing_minor, currency, status, suspension_reason, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
     `;
 
     const result = await client.query(query, values);
+    return result.rows[0] || null;
+  },
+
+  async moderateStatus(id, { status, suspensionReason = null }, client = db) {
+    const query = `
+      UPDATE properties
+      SET status = $1,
+          suspension_reason = $2,
+          updated_at = now()
+      WHERE id = $3
+      RETURNING id, host_id, title, description, location, capacity, pricing_minor, currency, status, suspension_reason, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
+    `;
+    const result = await client.query(query, [status, suspensionReason, id]);
+    return result.rows[0] || null;
+  },
+
+  async adjustRatingAggregate(id, { sumDelta = 0, countDelta = 0 }, client = db) {
+    const query = `
+      UPDATE properties
+      SET rating_sum = rating_sum + $1,
+          rating_count = rating_count + $2,
+          updated_at = now()
+      WHERE id = $3
+      RETURNING id, host_id, title, description, location, capacity, pricing_minor, currency, status, suspension_reason, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
+    `;
+    const result = await client.query(query, [sumDelta, countDelta, id]);
     return result.rows[0] || null;
   },
 
@@ -78,7 +116,7 @@ export const propertiesRepository = {
       UPDATE properties
       SET updated_at = now()
       WHERE id = $1
-      RETURNING id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
+      RETURNING id, host_id, title, description, location, capacity, pricing_minor, currency, status, suspension_reason, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
     `;
     const result = await client.query(query, [id]);
     return result.rows[0] || null;
@@ -86,7 +124,7 @@ export const propertiesRepository = {
 
   async findById(id, client = db) {
     const query = `
-      SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
+      SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, suspension_reason, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
       FROM properties
       WHERE id = $1
     `;
@@ -94,9 +132,20 @@ export const propertiesRepository = {
     return result.rows[0] || null;
   },
 
+  async findByIdForUpdate(id, client = db) {
+    const query = `
+      SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, suspension_reason, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
+      FROM properties
+      WHERE id = $1
+      FOR UPDATE
+    `;
+    const result = await client.query(query, [id]);
+    return result.rows[0] || null;
+  },
+
   async findActiveById(id, client = db) {
     const query = `
-      SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
+      SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
       FROM properties
       WHERE id = $1 AND status = 'ACTIVE'
     `;
@@ -135,6 +184,18 @@ export const propertiesRepository = {
       paramIndex++;
     }
 
+    if (filters.min_rating !== undefined) {
+      conditions.push(`rating_count > 0 AND (rating_sum::float8 / rating_count) >= $${paramIndex}`);
+      values.push(Number(filters.min_rating));
+      paramIndex++;
+    }
+
+    if (filters.event_type) {
+      conditions.push(`supported_event_types @> ARRAY[$${paramIndex}]::text[]`);
+      values.push(filters.event_type);
+      paramIndex++;
+    }
+
     if (filters.amenities && filters.amenities.length > 0) {
       const amenityNames = Array.isArray(filters.amenities)
         ? filters.amenities
@@ -151,16 +212,29 @@ export const propertiesRepository = {
       paramIndex++;
     }
 
+    let orderBySql = 'ORDER BY created_at DESC, id DESC';
+    if (filters.sort === 'rating' || filters.sort === 'rating_desc') {
+      orderBySql =
+        'ORDER BY CASE WHEN rating_count > 0 THEN rating_sum::float8 / rating_count ELSE 0 END DESC, rating_count DESC, created_at DESC, id DESC';
+    } else if (filters.sort === 'rating_asc') {
+      orderBySql =
+        'ORDER BY CASE WHEN rating_count > 0 THEN rating_sum::float8 / rating_count ELSE 0 END ASC, rating_count ASC, created_at DESC, id DESC';
+    } else if (filters.sort === 'price_asc') {
+      orderBySql = 'ORDER BY pricing_minor ASC, created_at DESC, id DESC';
+    } else if (filters.sort === 'price_desc') {
+      orderBySql = 'ORDER BY pricing_minor DESC, created_at DESC, id DESC';
+    }
+
     values.push(limit);
     const limitParam = `$${paramIndex++}`;
     values.push(offset);
     const offsetParam = `$${paramIndex++}`;
 
     const query = `
-      SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
+      SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
       FROM properties
       WHERE ${conditions.join(' AND ')}
-      ORDER BY created_at DESC, id DESC
+      ${orderBySql}
       LIMIT ${limitParam} OFFSET ${offsetParam}
     `;
 
@@ -196,6 +270,18 @@ export const propertiesRepository = {
     if (filters.max_price !== undefined) {
       conditions.push(`pricing_minor <= $${paramIndex}`);
       values.push(filters.max_price);
+      paramIndex++;
+    }
+
+    if (filters.min_rating !== undefined) {
+      conditions.push(`rating_count > 0 AND (rating_sum::float8 / rating_count) >= $${paramIndex}`);
+      values.push(Number(filters.min_rating));
+      paramIndex++;
+    }
+
+    if (filters.event_type) {
+      conditions.push(`supported_event_types @> ARRAY[$${paramIndex}]::text[]`);
+      values.push(filters.event_type);
       paramIndex++;
     }
 
@@ -285,7 +371,7 @@ export const propertiesRepository = {
 
   async findByHostId(hostId, client = db) {
     const query = `
-      SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
+      SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, suspension_reason, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
       FROM properties
       WHERE host_id = $1
       ORDER BY created_at DESC, id DESC;

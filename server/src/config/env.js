@@ -19,6 +19,19 @@ const disabledOrUrl = (val) => {
   return trimmed;
 };
 
+const cancellationTierSchema = z
+  .object({
+    min_days_before_start: z.number().finite().min(0),
+    refund_percent: z.number().int().min(0).max(100),
+  })
+  .strict();
+
+const DEFAULT_CANCELLATION_POLICY_TIERS = JSON.stringify([
+  { min_days_before_start: 7, refund_percent: 100 },
+  { min_days_before_start: 2, refund_percent: 50 },
+  { min_days_before_start: 0, refund_percent: 0 },
+]);
+
 const envSchema = z.object({
   NODE_ENV: z
     .enum(['development', 'production', 'test'])
@@ -283,6 +296,64 @@ const envSchema = z.object({
   OPENSEARCH_INDEX_PREFIX: z
     .string()
     .default('nestly'),
+
+  // Cancellation policy & refunds (Step 14A / D-1)
+  CANCELLATION_POLICY_TIERS: z.preprocess(
+    (val) => {
+      const raw = emptyToUndefined(val) ?? DEFAULT_CANCELLATION_POLICY_TIERS;
+      if (typeof raw !== 'string') return raw;
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return raw;
+      }
+    },
+    z
+      .array(cancellationTierSchema)
+      .min(1, 'At least one cancellation policy tier is required')
+      .superRefine((tiers, ctx) => {
+        for (let i = 1; i < tiers.length; i += 1) {
+          if (tiers[i].min_days_before_start >= tiers[i - 1].min_days_before_start) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: [i, 'min_days_before_start'],
+              message: 'Cancellation tiers must have strictly decreasing min_days_before_start thresholds',
+            });
+          }
+          if (tiers[i].refund_percent > tiers[i - 1].refund_percent) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: [i, 'refund_percent'],
+              message: 'Cancellation tier refund_percent must be non-increasing as booking start approaches',
+            });
+          }
+        }
+      }),
+  ),
+
+  REFUND_MAX_ATTEMPTS: z.preprocess(
+    emptyToUndefined,
+    z.string().default('5').transform(Number).pipe(z.number().int().positive()),
+  ),
+
+  REFUND_STALE_SECONDS: z.preprocess(
+    emptyToUndefined,
+    z.string().default('60').transform(Number).pipe(z.number().int().positive()),
+  ),
+
+  // Admin moderation & user status auth cache (Step 14B)
+  USER_AUTH_CACHE_TTL_SECONDS: z.preprocess(
+    emptyToUndefined,
+    z.string().default('30').transform(Number).pipe(z.number().int().min(1).max(60)),
+  ),
+
+  ADMIN_BOOTSTRAP_ALLOWED: z.preprocess(
+    emptyToUndefined,
+    z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+  ),
 }).superRefine((data, ctx) => {
   if (data.NODE_ENV === 'production') {
     const isWeakSecret = (val) => {

@@ -10,6 +10,8 @@ export const servicesApi = {
     if (query.q) params.set('q', query.q);
     if (query.category) params.set('category', query.category);
     if (query.max_price) params.set('max_price', String(query.max_price));
+    if (query.min_rating) params.set('min_rating', String(query.min_rating));
+    if (query.sort) params.set('sort', String(query.sort));
     if (query.page) params.set('page', String(query.page));
     if (query.limit) params.set('limit', String(query.limit));
 

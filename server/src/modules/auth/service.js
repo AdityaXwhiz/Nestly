@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { usersService } from '../users/service.js';
 import { env } from '../../config/env.js';
 import { AppError } from '../../errors/AppError.js';
+import { authSuspendedRejectionsTotal } from '../../infrastructure/metrics/index.js';
 
 const BCRYPT_SALT_ROUNDS = 10;
 
@@ -13,7 +14,7 @@ export const authService = {
   /**
    * Register a new user with CUSTOMER, HOST, or PROVIDER role.
    */
-  async register({ email, password, role }) {
+  async register({ email, password, role, first_name }) {
     const normalizedEmail = email.trim().toLowerCase();
 
     const existingUser = await usersService.getUserForAuth(normalizedEmail);
@@ -27,6 +28,7 @@ export const authService = {
       email: normalizedEmail,
       role,
       passwordHash,
+      firstName: first_name ?? null,
     });
 
     return user;
@@ -50,6 +52,15 @@ export const authService = {
     const matches = await bcrypt.compare(password, user.password_hash);
     if (!matches) {
       throw new AppError('INVALID_CREDENTIALS', 401, 'Invalid email or password');
+    }
+
+    if (user.status === 'SUSPENDED') {
+      authSuspendedRejectionsTotal.inc({ surface: 'login' });
+      throw new AppError(
+        'ACCOUNT_SUSPENDED',
+        403,
+        'Your account has been suspended. Please contact support.',
+      );
     }
 
     const payload = {

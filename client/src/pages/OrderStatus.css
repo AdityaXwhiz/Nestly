@@ -64,6 +64,98 @@
   color: var(--color-danger);
 }
 
+.order-action-banner.cancelling {
+  background-color: var(--color-warning-bg);
+  border: 1px solid var(--color-warning-border);
+  color: var(--color-warning);
+}
+
+.order-action-banner.cancelled {
+  background-color: var(--color-bg-subtle);
+  border: 1px solid var(--color-border-strong);
+  color: var(--color-text-primary);
+}
+
+.cancel-action-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.75rem 1rem;
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius-md);
+}
+
+.cancel-helper-text {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-secondary);
+}
+
+.btn-cancel-outline {
+  color: #991b1b;
+  border-color: #fca5a5;
+}
+
+.btn-cancel-outline:hover:not(:disabled) {
+  background-color: #fef2f2;
+  border-color: #ef4444;
+}
+
+.cancel-preview-panel {
+  padding: 1.25rem;
+  border-radius: var(--radius-md);
+  background-color: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: var(--color-text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+}
+
+.cancel-policy-alert {
+  padding: 0.75rem;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-danger-bg);
+  border: 1px solid var(--color-danger-border);
+  color: #991b1b;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+}
+
+.cancel-preview-details {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 1rem;
+}
+
+.cancel-refund-amount {
+  font-weight: var(--font-weight-bold);
+}
+
+.cancel-fee-note {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+}
+
+.cancel-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.btn-cancel-confirm {
+  background-color: #b91c1c;
+  border-color: #b91c1c;
+  color: #ffffff;
+}
+
+.btn-cancel-confirm:hover:not(:disabled) {
+  background-color: #991b1b;
+  border-color: #991b1b;
+  color: #ffffff;
+}
+
 .order-details-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);

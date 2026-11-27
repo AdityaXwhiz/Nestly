@@ -30,7 +30,7 @@ export const servicesRepository = {
       )
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
       RETURNING id, provider_id, title, description, category, kind, price_minor,
-                currency, duration_minutes, capacity, status, version, created_at, updated_at
+                currency, duration_minutes, capacity, status, suspension_reason, rating_sum, rating_count, version, created_at, updated_at
     `;
     const result = await client.query(query, [
       providerId,
@@ -84,10 +84,38 @@ export const servicesRepository = {
       SET ${setClauses.join(', ')}
       WHERE id = $${paramIndex}
       RETURNING id, provider_id, title, description, category, kind, price_minor,
-                currency, duration_minutes, capacity, status, version, created_at, updated_at
+                currency, duration_minutes, capacity, status, suspension_reason, rating_sum, rating_count, version, created_at, updated_at
     `;
 
     const result = await client.query(query, values);
+    return result.rows[0] || null;
+  },
+
+  async moderateStatus(id, { status, suspensionReason = null }, client = db) {
+    const query = `
+      UPDATE services
+      SET status = $1,
+          suspension_reason = $2,
+          updated_at = now()
+      WHERE id = $3
+      RETURNING id, provider_id, title, description, category, kind, price_minor,
+                currency, duration_minutes, capacity, status, suspension_reason, rating_sum, rating_count, version, created_at, updated_at
+    `;
+    const result = await client.query(query, [status, suspensionReason, id]);
+    return result.rows[0] || null;
+  },
+
+  async adjustRatingAggregate(id, { sumDelta = 0, countDelta = 0 }, client = db) {
+    const query = `
+      UPDATE services
+      SET rating_sum = rating_sum + $1,
+          rating_count = rating_count + $2,
+          updated_at = now()
+      WHERE id = $3
+      RETURNING id, provider_id, title, description, category, kind, price_minor,
+                currency, duration_minutes, capacity, status, suspension_reason, rating_sum, rating_count, version, created_at, updated_at
+    `;
+    const result = await client.query(query, [sumDelta, countDelta, id]);
     return result.rows[0] || null;
   },
 
@@ -97,7 +125,7 @@ export const servicesRepository = {
       SET updated_at = now()
       WHERE id = $1
       RETURNING id, provider_id, title, description, category, kind, price_minor,
-                currency, duration_minutes, capacity, status, version, created_at, updated_at
+                currency, duration_minutes, capacity, status, suspension_reason, rating_sum, rating_count, version, created_at, updated_at
     `;
     const result = await client.query(query, [id]);
     return result.rows[0] || null;
@@ -106,9 +134,35 @@ export const servicesRepository = {
   async findById(id, client = db) {
     const query = `
       SELECT id, provider_id, title, description, category, kind, price_minor,
-             currency, duration_minutes, capacity, status, version, created_at, updated_at
+             currency, duration_minutes, capacity, status, suspension_reason, rating_sum, rating_count, version, created_at, updated_at
       FROM services
       WHERE id = $1
+    `;
+    const result = await client.query(query, [id]);
+    return result.rows[0] || null;
+  },
+
+  async findByIds(ids, client = db) {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return [];
+    }
+    const query = `
+      SELECT id, provider_id, title, description, category, kind, price_minor,
+             currency, duration_minutes, capacity, status, suspension_reason, rating_sum, rating_count, version, created_at, updated_at
+      FROM services
+      WHERE id = ANY($1::uuid[])
+    `;
+    const result = await client.query(query, [ids]);
+    return result.rows;
+  },
+
+  async findByIdForUpdate(id, client = db) {
+    const query = `
+      SELECT id, provider_id, title, description, category, kind, price_minor,
+             currency, duration_minutes, capacity, status, suspension_reason, rating_sum, rating_count, version, created_at, updated_at
+      FROM services
+      WHERE id = $1
+      FOR UPDATE
     `;
     const result = await client.query(query, [id]);
     return result.rows[0] || null;
@@ -117,7 +171,7 @@ export const servicesRepository = {
   async findActiveById(id, client = db) {
     const query = `
       SELECT id, provider_id, title, description, category, kind, price_minor,
-             currency, duration_minutes, capacity, status, version, created_at, updated_at
+             currency, duration_minutes, capacity, status, rating_sum, rating_count, version, created_at, updated_at
       FROM services
       WHERE id = $1 AND status = 'ACTIVE'
     `;
@@ -149,6 +203,25 @@ export const servicesRepository = {
       paramIndex++;
     }
 
+    if (filters.min_rating !== undefined) {
+      conditions.push(`rating_count > 0 AND (rating_sum::float8 / rating_count) >= $${paramIndex}`);
+      values.push(Number(filters.min_rating));
+      paramIndex++;
+    }
+
+    let orderBySql = 'ORDER BY created_at DESC, id DESC';
+    if (filters.sort === 'rating' || filters.sort === 'rating_desc') {
+      orderBySql =
+        'ORDER BY CASE WHEN rating_count > 0 THEN rating_sum::float8 / rating_count ELSE 0 END DESC, rating_count DESC, created_at DESC, id DESC';
+    } else if (filters.sort === 'rating_asc') {
+      orderBySql =
+        'ORDER BY CASE WHEN rating_count > 0 THEN rating_sum::float8 / rating_count ELSE 0 END ASC, rating_count ASC, created_at DESC, id DESC';
+    } else if (filters.sort === 'price_asc') {
+      orderBySql = 'ORDER BY price_minor ASC, created_at DESC, id DESC';
+    } else if (filters.sort === 'price_desc') {
+      orderBySql = 'ORDER BY price_minor DESC, created_at DESC, id DESC';
+    }
+
     values.push(limit);
     const limitParam = `$${paramIndex++}`;
     values.push(offset);
@@ -156,10 +229,10 @@ export const servicesRepository = {
 
     const query = `
       SELECT id, provider_id, title, description, category, kind, price_minor,
-             currency, duration_minutes, capacity, status, version, created_at, updated_at
+             currency, duration_minutes, capacity, status, rating_sum, rating_count, version, created_at, updated_at
       FROM services
       WHERE ${conditions.join(' AND ')}
-      ORDER BY created_at DESC, id DESC
+      ${orderBySql}
       LIMIT ${limitParam} OFFSET ${offsetParam}
     `;
 
@@ -191,6 +264,12 @@ export const servicesRepository = {
       paramIndex++;
     }
 
+    if (filters.min_rating !== undefined) {
+      conditions.push(`rating_count > 0 AND (rating_sum::float8 / rating_count) >= $${paramIndex}`);
+      values.push(Number(filters.min_rating));
+      paramIndex++;
+    }
+
     const query = `
       SELECT count(*)::int AS total
       FROM services
@@ -210,7 +289,7 @@ export const servicesRepository = {
   async findByProviderId(providerId, client = db) {
     const query = `
       SELECT id, provider_id, title, description, category, kind, price_minor,
-             currency, duration_minutes, capacity, status, version, created_at, updated_at
+             currency, duration_minutes, capacity, status, suspension_reason, rating_sum, rating_count, version, created_at, updated_at
       FROM services
       WHERE provider_id = $1
       ORDER BY created_at DESC, id DESC;

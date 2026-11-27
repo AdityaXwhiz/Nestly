@@ -4,6 +4,7 @@ import {
   getServicesIndexAlias,
   propertiesIndexSettings,
   servicesIndexSettings,
+  computeRatingAvg,
 } from './mappings.js';
 import { pool } from '../postgres.js';
 import { propertiesRepository } from '../../modules/properties/repository.js';
@@ -44,8 +45,9 @@ export async function reindexProperties({
 
   while (true) {
     const res = await pool.query(
-      `SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
+      `SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
        FROM properties
+       WHERE status NOT IN ('SUSPENDED', 'DELETED')
        ORDER BY created_at ASC
        LIMIT $1 OFFSET $2`,
       [batchSize, offset],
@@ -82,7 +84,11 @@ export async function reindexProperties({
         currency: prop.currency,
         status: prop.status,
         amenities,
+        supported_event_types: prop.supported_event_types || [],
         cover_image_url: coverImageUrl,
+        rating_sum: Number(prop.rating_sum || 0),
+        rating_count: Number(prop.rating_count || 0),
+        rating_avg: computeRatingAvg(prop.rating_sum, prop.rating_count),
         version: Number(prop.version || 1),
         created_at: prop.created_at,
         updated_at: prop.updated_at,
@@ -114,7 +120,7 @@ export async function reindexProperties({
 
   // 4. Catch-up pass: re-index any records with updated_at >= startTime (Change #3)
   const catchUpRes = await pool.query(
-    `SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
+    `SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, supported_event_types, rating_sum, rating_count, version, created_at, updated_at
      FROM properties
      WHERE updated_at >= $1`,
     [startTime],
@@ -129,6 +135,11 @@ export async function reindexProperties({
     ]);
 
     for (const prop of catchUpRes.rows) {
+      if (prop.status === 'SUSPENDED' || prop.status === 'DELETED') {
+        await client.delete({ index: alias, id: prop.id }).catch(() => {});
+        continue;
+      }
+
       const amenities = amenityMap.get(prop.id) || [];
       const images = imageMap.get(prop.id) || [];
       const coverImageUrl = images[0] ? formatImage(images[0]).url : null;
@@ -144,7 +155,11 @@ export async function reindexProperties({
         currency: prop.currency,
         status: prop.status,
         amenities,
+        supported_event_types: prop.supported_event_types || [],
         cover_image_url: coverImageUrl,
+        rating_sum: Number(prop.rating_sum || 0),
+        rating_count: Number(prop.rating_count || 0),
+        rating_avg: computeRatingAvg(prop.rating_sum, prop.rating_count),
         version: Number(prop.version || 1),
         created_at: prop.created_at,
         updated_at: prop.updated_at,
@@ -205,8 +220,9 @@ export async function reindexServices({
 
   while (true) {
     const res = await pool.query(
-      `SELECT id, provider_id, title, description, category, kind, price_minor, currency, duration_minutes, capacity, status, version, created_at, updated_at
+      `SELECT id, provider_id, title, description, category, kind, price_minor, currency, duration_minutes, capacity, status, rating_sum, rating_count, version, created_at, updated_at
        FROM services
+       WHERE status NOT IN ('SUSPENDED', 'DELETED')
        ORDER BY created_at ASC
        LIMIT $1 OFFSET $2`,
       [batchSize, offset],
@@ -234,6 +250,9 @@ export async function reindexServices({
         duration_minutes: svc.duration_minutes ? Number(svc.duration_minutes) : null,
         capacity: svc.capacity ? Number(svc.capacity) : null,
         status: svc.status,
+        rating_sum: Number(svc.rating_sum || 0),
+        rating_count: Number(svc.rating_count || 0),
+        rating_avg: computeRatingAvg(svc.rating_sum, svc.rating_count),
         version: Number(svc.version || 1),
         created_at: svc.created_at,
         updated_at: svc.updated_at,
@@ -264,7 +283,7 @@ export async function reindexServices({
 
   // 4. Catch-up pass (Change #3)
   const catchUpRes = await pool.query(
-    `SELECT id, provider_id, title, description, category, kind, price_minor, currency, duration_minutes, capacity, status, version, created_at, updated_at
+    `SELECT id, provider_id, title, description, category, kind, price_minor, currency, duration_minutes, capacity, status, rating_sum, rating_count, version, created_at, updated_at
      FROM services
      WHERE updated_at >= $1`,
     [startTime],
@@ -273,6 +292,11 @@ export async function reindexServices({
   if (catchUpRes.rows.length > 0) {
     console.log(`[reindex:services] Catch-up pass indexing ${catchUpRes.rows.length} records updated during reindex...`);
     for (const svc of catchUpRes.rows) {
+      if (svc.status === 'SUSPENDED' || svc.status === 'DELETED') {
+        await client.delete({ index: alias, id: svc.id }).catch(() => {});
+        continue;
+      }
+
       const doc = {
         id: svc.id,
         provider_id: svc.provider_id,
@@ -285,6 +309,9 @@ export async function reindexServices({
         duration_minutes: svc.duration_minutes ? Number(svc.duration_minutes) : null,
         capacity: svc.capacity ? Number(svc.capacity) : null,
         status: svc.status,
+        rating_sum: Number(svc.rating_sum || 0),
+        rating_count: Number(svc.rating_count || 0),
+        rating_avg: computeRatingAvg(svc.rating_sum, svc.rating_count),
         version: Number(svc.version || 1),
         created_at: svc.created_at,
         updated_at: svc.updated_at,

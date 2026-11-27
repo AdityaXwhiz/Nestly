@@ -2,8 +2,21 @@ import { servicesRepository } from './repository.js';
 import { providersService } from '../providers/service.js';
 import { outboxRepository } from '../outbox/repository.js';
 import { withTx } from '../../infrastructure/postgres.js';
-import { remember, del, generateSearchCacheKey } from '../../infrastructure/redis/cache.js';
+import { remember, del, delByPrefix, generateSearchCacheKey } from '../../infrastructure/redis/cache.js';
+import { computeRatingAvg } from '../../infrastructure/opensearch/mappings.js';
 import { AppError } from '../../errors/AppError.js';
+
+function withServiceRatings(service) {
+  if (!service) return null;
+  const ratingSum = Number(service.rating_sum || 0);
+  const ratingCount = Number(service.rating_count || 0);
+  return {
+    ...service,
+    rating_sum: ratingSum,
+    rating_count: ratingCount,
+    rating_avg: computeRatingAvg(ratingSum, ratingCount),
+  };
+}
 
 export const servicesService = {
   async createService(data, user) {
@@ -57,7 +70,7 @@ export const servicesService = {
         tx,
       );
 
-      return service;
+      return withServiceRatings(service);
     });
   },
 
@@ -73,6 +86,22 @@ export const servicesService = {
       const provider = await providersService.getProviderByUserId(user.id);
       if (!provider || existing.provider_id !== provider.id) {
         throw new AppError('FORBIDDEN', 403, 'You do not own this service');
+      }
+
+      if (data.status && existing.status === 'SUSPENDED') {
+        throw new AppError(
+          'FORBIDDEN',
+          403,
+          'Suspended services can only be reactivated by an administrator',
+        );
+      }
+
+      if (data.status && data.status !== 'ACTIVE' && data.status !== 'INACTIVE') {
+        throw new AppError(
+          'FORBIDDEN',
+          403,
+          'Providers may only set status to ACTIVE or INACTIVE',
+        );
       }
     }
 
@@ -115,7 +144,7 @@ export const servicesService = {
       );
 
       await del(`cache:service:${id}`);
-      return updated;
+      return withServiceRatings(updated);
     });
   },
 
@@ -125,7 +154,7 @@ export const servicesService = {
       if (!service) {
         throw new AppError('SERVICE_NOT_FOUND', 404, 'Service not found');
       }
-      return service;
+      return withServiceRatings(service);
     };
 
     if (bypassCache) {
@@ -133,6 +162,11 @@ export const servicesService = {
     }
 
     return remember(`cache:service:${id}`, 300, fetchDirect);
+  },
+
+  async getServicesByIds(ids, client = undefined) {
+    const rows = await servicesRepository.findByIds(ids, client);
+    return rows.map(withServiceRatings);
   },
 
   async listServices(query = {}, { bypassCache = false } = {}) {
@@ -145,6 +179,8 @@ export const servicesService = {
         q: query.q,
         category: query.category,
         max_price: query.max_price,
+        min_rating: query.min_rating,
+        sort: query.sort,
       };
 
       const [services, total] = await Promise.all([
@@ -153,7 +189,7 @@ export const servicesService = {
       ]);
 
       return {
-        services,
+        services: services.map(withServiceRatings),
         pagination: {
           page,
           limit,
@@ -182,7 +218,7 @@ export const servicesService = {
       return { services: [] };
     }
     const services = await servicesRepository.findByProviderId(provider.id);
-    return { services };
+    return { services: services.map(withServiceRatings) };
   },
 
   /**
@@ -200,5 +236,106 @@ export const servicesService = {
     if (!service) return null;
     const provider = await providersService.findProviderInternal(service.provider_id, client);
     return provider ? provider.user_id : null;
+  },
+
+  /**
+   * Admin moderation transition inside an existing transaction (Step 14B).
+   * Bumps version (via DB trigger) and emits service.status_changed outbox event.
+   */
+  async moderateServiceStatus(id, { status, reason }, client) {
+    const existing = await servicesRepository.findByIdForUpdate(id, client);
+    if (!existing) {
+      throw new AppError('SERVICE_NOT_FOUND', 404, 'Service not found');
+    }
+
+    if (status === 'SUSPENDED' && existing.status === 'SUSPENDED') {
+      throw new AppError('INVALID_STATUS_TRANSITION', 409, 'Service is already SUSPENDED');
+    }
+
+    if (status === 'ACTIVE' && existing.status !== 'SUSPENDED') {
+      throw new AppError(
+        'INVALID_STATUS_TRANSITION',
+        409,
+        `Only SUSPENDED services can be reactivated via moderation (current: ${existing.status})`,
+      );
+    }
+
+    const updated = await servicesRepository.moderateStatus(
+      id,
+      {
+        status,
+        suspensionReason: status === 'SUSPENDED' ? reason : null,
+      },
+      client,
+    );
+
+    await outboxRepository.createEvent(
+      {
+        aggregateId: id,
+        eventType: 'service.status_changed',
+        payload: {
+          id,
+          providerId: updated.provider_id,
+          status: updated.status,
+          version: Number(updated.version || 1),
+          reason: updated.suspension_reason,
+        },
+      },
+      client,
+    );
+
+    return {
+      service: updated,
+      beforeState: {
+        status: existing.status,
+        suspension_reason: existing.suspension_reason,
+      },
+      afterState: {
+        status: updated.status,
+        suspension_reason: updated.suspension_reason,
+      },
+    };
+  },
+
+  async invalidateServiceCaches(id) {
+    await Promise.all([
+      del(`cache:service:${id}`),
+      delByPrefix('cache:search:services:'),
+      delByPrefix('cache:search:search:services:'),
+    ]);
+  },
+
+  /**
+   * Atomically apply review rating deltas in SQL inside an existing transaction,
+   * bumping version (via DB trigger) and emitting service.updated outbox event.
+   */
+  async applyRatingDelta(id, { sumDelta = 0, countDelta = 0 }, client) {
+    const updated = await servicesRepository.adjustRatingAggregate(
+      id,
+      { sumDelta, countDelta },
+      client,
+    );
+    if (!updated) {
+      throw new AppError('SERVICE_NOT_FOUND', 404, 'Service not found');
+    }
+
+    const enriched = withServiceRatings(updated);
+    await outboxRepository.createEvent(
+      {
+        aggregateId: id,
+        eventType: 'service.updated',
+        payload: {
+          id,
+          providerId: updated.provider_id,
+          rating_sum: enriched.rating_sum,
+          rating_count: enriched.rating_count,
+          rating_avg: enriched.rating_avg,
+          version: Number(updated.version || 1),
+        },
+      },
+      client,
+    );
+
+    return enriched;
   },
 };

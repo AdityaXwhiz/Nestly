@@ -415,4 +415,8 @@ export const reservationsService = {
     }
     return withTx(execute);
   },
+
+  async getServiceSlotAvailability(serviceId, slot) {
+    return reservationsRepository.findServiceSlotCapacity(serviceId, slot);
+  },
 };

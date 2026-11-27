@@ -7,6 +7,7 @@ import {
   createOrderSchema,
   orderIdParamSchema,
   listOrdersQuerySchema,
+  cancelOrderSchema,
 } from './validation.js';
 
 const router = Router();
@@ -44,6 +45,24 @@ router.post(
   authZ('CUSTOMER'),
   validate({ params: orderIdParamSchema }),
   ordersController.holdOrder,
+);
+
+// GET /api/v1/orders/:id/cancellation-preview (Owner or ADMIN)
+router.get(
+  '/:id/cancellation-preview',
+  authN,
+  authZ('CUSTOMER', 'ADMIN'),
+  validate({ params: orderIdParamSchema }),
+  ordersController.getCancellationPreview,
+);
+
+// POST /api/v1/orders/:id/cancel (Owner or ADMIN; state-based idempotency, no Idempotency-Key required)
+router.post(
+  '/:id/cancel',
+  authN,
+  authZ('CUSTOMER', 'ADMIN'),
+  validate({ params: orderIdParamSchema, body: cancelOrderSchema }),
+  ordersController.cancelOrder,
 );
 
 export default router;

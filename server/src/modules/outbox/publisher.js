@@ -40,14 +40,15 @@ import { logger, runWithRequestContext } from '../../middleware/requestLogger.js
  * - any other event -> analytics
  */
 export function resolveTargetQueues(eventType) {
-  if (eventType === 'order.confirmed') {
+  if (eventType === 'order.confirmed' || eventType === 'order.cancelled') {
     return ['notifications', 'provider-actions', 'analytics'];
   }
 
   if (
     eventType === 'payment.failed' ||
     eventType === 'payment.refund_required' ||
-    eventType === 'payment.refunded'
+    eventType === 'payment.refunded' ||
+    eventType === 'review.created'
   ) {
     return ['notifications', 'analytics'];
   }

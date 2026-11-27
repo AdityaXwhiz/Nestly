@@ -2,6 +2,7 @@ import { useState, useMemo, useId } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { propertiesApi } from '../api/properties.js';
+import { reviewsApi } from '../api/reviews.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { Card } from '../components/common/Card.jsx';
 import { Badge } from '../components/common/Badge.jsx';
@@ -22,6 +23,7 @@ export function PropertyDetail() {
   const navigate = useNavigate();
   const { user, isAuthenticated } = useAuth();
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
+  const [reviewPage, setReviewPage] = useState(1);
 
   // Date picker state for availability checking
   const todayStr = useMemo(() => toInputDateFormat(new Date()), []);
@@ -92,6 +94,22 @@ export function PropertyDetail() {
 
   const images = property?.images || [];
   const activeImage = images[selectedImageIndex] || (property?.cover_image_url ? { url: property.cover_image_url } : null);
+
+  const {
+    data: reviewsData,
+    isLoading: isReviewsLoading,
+    isError: isReviewsError,
+  } = useQuery({
+    queryKey: ['property-reviews', id, reviewPage],
+    queryFn: () => reviewsApi.getPropertyReviews(id, { page: reviewPage, limit: 10 }),
+    enabled: Boolean(id && property),
+    retry: false,
+  });
+
+  const ratingCount = Number(reviewsData?.summary?.rating_count ?? property?.rating_count ?? 0);
+  const ratingAvg = Number(reviewsData?.summary?.rating_avg ?? property?.rating_avg ?? 0);
+  const reviewsList = reviewsData?.reviews || [];
+  const reviewsPagination = reviewsData?.pagination || { page: 1, totalPages: 1 };
 
   const timeZone = getUserTimeZone();
   const checkInInputId = useId();
@@ -191,6 +209,11 @@ export function PropertyDetail() {
             <div className="detail-badges">
               <Badge variant="accent">{property.capacity} guests</Badge>
               <Badge variant="neutral">Entire Property</Badge>
+              {ratingCount > 0 && (
+                <Badge variant="accent">
+                  ★ {ratingAvg.toFixed(1)} ({ratingCount} {ratingCount === 1 ? 'review' : 'reviews'})
+                </Badge>
+              )}
             </div>
           </header>
 
@@ -211,6 +234,90 @@ export function PropertyDetail() {
               </div>
             </section>
           )}
+
+          <section className="detail-section" aria-label="Guest Reviews">
+            <h2 className="detail-section-title">
+              Guest Reviews{ratingCount > 0 ? ` (${ratingCount})` : ''}
+            </h2>
+            {ratingCount > 0 && (
+              <p className="detail-description" style={{ marginBottom: 'var(--space-3)' }}>
+                Average rating: ★ {ratingAvg.toFixed(1)} out of 5 ({ratingCount} verified {ratingCount === 1 ? 'review' : 'reviews'})
+              </p>
+            )}
+
+            {isReviewsLoading && (
+              <p className="detail-description">Loading guest reviews...</p>
+            )}
+
+            {isReviewsError && (
+              <p className="detail-description">Reviews are currently unavailable.</p>
+            )}
+
+            {!isReviewsLoading && !isReviewsError && reviewsList.length === 0 && (
+              <p className="detail-description">No guest reviews yet.</p>
+            )}
+
+            {!isReviewsLoading && !isReviewsError && reviewsList.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+                {reviewsList.map((review) => (
+                  <article
+                    key={review.id}
+                    style={{
+                      border: '1px solid var(--color-border-subtle)',
+                      borderRadius: 'var(--radius-md)',
+                      padding: 'var(--space-4)',
+                      backgroundColor: 'var(--color-surface)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 'var(--space-2)' }}>
+                      <div>
+                        <strong>{review.reviewer_first_name || 'Verified Guest'}</strong>
+                        <span
+                          style={{
+                            marginLeft: 'var(--space-2)',
+                            fontSize: 'var(--font-size-xs)',
+                            color: 'var(--color-text-muted)',
+                          }}
+                        >
+                          {formatDate(review.created_at)}
+                        </span>
+                      </div>
+                      <Badge variant="accent" aria-label={`${review.rating} out of 5 stars`}>
+                        ★ {review.rating} / 5
+                      </Badge>
+                    </div>
+                    {review.comment && (
+                      <p className="detail-description" style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
+                        {review.comment}
+                      </p>
+                    )}
+                  </article>
+                ))}
+
+                {reviewsPagination.totalPages > 1 && (
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 'var(--space-2)' }}>
+                    <Button
+                      variant="outline"
+                      disabled={reviewPage <= 1}
+                      onClick={() => setReviewPage((p) => Math.max(1, p - 1))}
+                    >
+                      Previous
+                    </Button>
+                    <span style={{ fontSize: 'var(--font-size-xs)', color: 'var(--color-text-muted)' }}>
+                      Page {reviewsPagination.page} of {reviewsPagination.totalPages}
+                    </span>
+                    <Button
+                      variant="outline"
+                      disabled={reviewPage >= reviewsPagination.totalPages}
+                      onClick={() => setReviewPage((p) => p + 1)}
+                    >
+                      Next
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
         </div>
 
         {/* Sidebar: Price and Availability Checker */}

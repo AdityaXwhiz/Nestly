@@ -8,6 +8,12 @@ export function getServicesIndexAlias(prefix = env.OPENSEARCH_INDEX_PREFIX) {
   return `${prefix}_services`;
 }
 
+export function computeRatingAvg(ratingSum, ratingCount) {
+  const count = Number(ratingCount || 0);
+  if (count <= 0) return 0;
+  return Number((Number(ratingSum || 0) / count).toFixed(4));
+}
+
 export const propertiesIndexSettings = {
   settings: {
     number_of_shards: 1,
@@ -41,7 +47,11 @@ export const propertiesIndexSettings = {
       currency: { type: 'keyword' },
       status: { type: 'keyword' },
       amenities: { type: 'keyword' },
+      supported_event_types: { type: 'keyword' },
       cover_image_url: { type: 'keyword' },
+      rating_sum: { type: 'long' },
+      rating_count: { type: 'integer' },
+      rating_avg: { type: 'float' },
       version: { type: 'long' },
       created_at: { type: 'date' },
       updated_at: { type: 'date' },
@@ -72,6 +82,9 @@ export const servicesIndexSettings = {
       duration_minutes: { type: 'integer' },
       capacity: { type: 'integer' },
       status: { type: 'keyword' },
+      rating_sum: { type: 'long' },
+      rating_count: { type: 'integer' },
+      rating_avg: { type: 'float' },
       version: { type: 'long' },
       created_at: { type: 'date' },
       updated_at: { type: 'date' },

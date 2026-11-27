@@ -50,6 +50,13 @@ export async function ensureAliasesExist({
           throw createErr;
         }
       }
+    } else {
+      await client.indices
+        .putMapping({
+          index: propertiesAlias,
+          body: propertiesIndexSettings.mappings,
+        })
+        .catch(() => {});
     }
   } catch (err) {
     logger.error({ err }, 'Error ensuring properties alias exists');
@@ -82,6 +89,13 @@ export async function ensureAliasesExist({
           throw createErr;
         }
       }
+    } else {
+      await client.indices
+        .putMapping({
+          index: servicesAlias,
+          body: servicesIndexSettings.mappings,
+        })
+        .catch(() => {});
     }
   } catch (err) {
     logger.error({ err }, 'Error ensuring services alias exists');

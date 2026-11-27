@@ -31,6 +31,7 @@ export const ADVISORY_LOCK_PAYMENT_RECONCILER = 1004;
 export const ADVISORY_LOCK_CLEANUP = 1005;
 export const ADVISORY_LOCK_NOTIFICATION_RETRY = 1006;
 export const ADVISORY_LOCK_DLQ_MONITOR = 1007;
+export const ADVISORY_LOCK_REFUND_RETRY = 1008;
 
 /**
  * Execute a scheduler tick protected by a transaction-level advisory lock.
@@ -202,6 +203,17 @@ export async function runDlqMonitorTick({ maxAgeSeconds = 300 } = {}) {
 }
 
 /**
+ * 8. Refund retry tick (role: schedulers, Step 14A)
+ * Retries refunds stuck in PENDING and completes CANCELLING orders when done.
+ * Advisory lock used as mutex.
+ */
+export async function runRefundRetryTick({ batchSize = 20, maxDurationMs = 8000 } = {}) {
+  return runSchedulerTick(ADVISORY_LOCK_REFUND_RETRY, 'refund_retry', async () => {
+    return paymentsService.retryPendingRefunds({ batchSize, maxDurationMs });
+  });
+}
+
+/**
  * Parse WORKER_ROLES env or array into a normalized Set of enabled role names.
  * Valid roles: publisher, schedulers, notification, provider-actions, analytics
  */
@@ -229,6 +241,7 @@ export function startWorker({
   notificationRetryIntervalMs = 60000,
   cleanupIntervalMs = 300000,
   dlqMonitorIntervalMs = 60000,
+  refundRetryIntervalMs = 30000,
   collectorIntervalMs = 10000,
   consumerOptions = {},
   closePoolOnStop = false,
@@ -280,6 +293,9 @@ export function startWorker({
     runDlqMonitorTick().catch((err) =>
       logger.error({ err: err.message }, 'DLQ monitor tick error'),
     );
+    runRefundRetryTick().catch((err) =>
+      logger.error({ err: err.message }, 'Refund retry tick error'),
+    );
 
     intervals.push(
       setInterval(() => {
@@ -325,6 +341,14 @@ export function startWorker({
           logger.error({ err: err.message }, 'DLQ monitor tick error'),
         );
       }, dlqMonitorIntervalMs),
+    );
+
+    intervals.push(
+      setInterval(() => {
+        runRefundRetryTick().catch((err) =>
+          logger.error({ err: err.message }, 'Refund retry tick error'),
+        );
+      }, refundRetryIntervalMs),
     );
 
     // Periodic collector gauges run ONLY in schedulers role (Changes #2 & #3)

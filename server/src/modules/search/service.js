@@ -2,6 +2,7 @@ import { openSearchClient } from '../../infrastructure/opensearch/client.js';
 import {
   getPropertiesIndexAlias,
   getServicesIndexAlias,
+  computeRatingAvg,
 } from '../../infrastructure/opensearch/mappings.js';
 import { propertiesService } from '../properties/service.js';
 import { servicesService } from '../services/service.js';
@@ -10,7 +11,39 @@ import { searchDegradedTotal } from '../../infrastructure/metrics/index.js';
 import { logger } from '../../middleware/requestLogger.js';
 import { env } from '../../config/env.js';
 
+function resolveOpenSearchSort(sortParam, hasQuery, priceField) {
+  switch (sortParam) {
+    case 'rating':
+    case 'rating_desc':
+      return [
+        { rating_avg: { order: 'desc', unmapped_type: 'float' } },
+        { rating_count: { order: 'desc', unmapped_type: 'integer' } },
+        { created_at: { order: 'desc' } },
+        { id: { order: 'desc' } },
+      ];
+    case 'rating_asc':
+      return [
+        { rating_avg: { order: 'asc', unmapped_type: 'float' } },
+        { rating_count: { order: 'asc', unmapped_type: 'integer' } },
+        { created_at: { order: 'desc' } },
+        { id: { order: 'desc' } },
+      ];
+    case 'price_asc':
+      return [{ [priceField]: { order: 'asc' } }, { created_at: { order: 'desc' } }, { id: { order: 'desc' } }];
+    case 'price_desc':
+      return [{ [priceField]: { order: 'desc' } }, { created_at: { order: 'desc' } }, { id: { order: 'desc' } }];
+    case 'newest':
+      return [{ created_at: { order: 'desc' } }, { id: { order: 'desc' } }];
+    default:
+      return hasQuery
+        ? [{ _score: { order: 'desc' } }, { id: { order: 'asc' } }]
+        : [{ created_at: { order: 'desc' } }, { id: { order: 'desc' } }];
+  }
+}
+
 export function formatPublicProperty(p) {
+  const ratingSum = Number(p.rating_sum || 0);
+  const ratingCount = Number(p.rating_count || 0);
   return {
     id: p.id,
     host_id: p.host_id,
@@ -21,18 +54,25 @@ export function formatPublicProperty(p) {
     pricing_minor: Number(p.pricing_minor),
     currency: p.currency,
     amenities: p.amenities || [],
+    supported_event_types: p.supported_event_types || [],
     cover_image_url:
       p.cover_image_url !== undefined
         ? p.cover_image_url
         : p.images && p.images[0]
           ? p.images[0].url
           : null,
+    rating_sum: ratingSum,
+    rating_count: ratingCount,
+    rating_avg:
+      p.rating_avg !== undefined ? Number(p.rating_avg) : computeRatingAvg(ratingSum, ratingCount),
     created_at: p.created_at,
     updated_at: p.updated_at,
   };
 }
 
 export function formatPublicService(s) {
+  const ratingSum = Number(s.rating_sum || 0);
+  const ratingCount = Number(s.rating_count || 0);
   return {
     id: s.id,
     provider_id: s.provider_id,
@@ -44,6 +84,10 @@ export function formatPublicService(s) {
     currency: s.currency,
     duration_minutes: s.duration_minutes ? Number(s.duration_minutes) : null,
     capacity: s.capacity ? Number(s.capacity) : null,
+    rating_sum: ratingSum,
+    rating_count: ratingCount,
+    rating_avg:
+      s.rating_avg !== undefined ? Number(s.rating_avg) : computeRatingAvg(ratingSum, ratingCount),
     created_at: s.created_at,
     updated_at: s.updated_at,
   };
@@ -123,6 +167,14 @@ export const searchService = {
       });
     }
 
+    if (query.min_rating !== undefined) {
+      filter.push({
+        range: {
+          rating_avg: { gte: Number(query.min_rating) },
+        },
+      });
+    }
+
     if (query.amenities && query.amenities.length > 0) {
       for (const amenity of query.amenities) {
         filter.push({
@@ -133,13 +185,19 @@ export const searchService = {
       }
     }
 
+    if (query.event_type) {
+      filter.push({
+        term: {
+          supported_event_types: query.event_type,
+        },
+      });
+    }
+
     const page = Number(query.page || 1);
     const limit = Math.min(Number(query.limit || 20), 50);
     const from = (page - 1) * limit;
 
-    const sort = query.q
-      ? [{ _score: { order: 'desc' } }, { id: { order: 'asc' } }]
-      : [{ created_at: { order: 'desc' } }, { id: { order: 'desc' } }];
+    const sort = resolveOpenSearchSort(query.sort, Boolean(query.q), 'pricing_minor');
 
     const response = await client.search({
       index: propertiesAlias,
@@ -248,13 +306,19 @@ export const searchService = {
       });
     }
 
+    if (query.min_rating !== undefined) {
+      filter.push({
+        range: {
+          rating_avg: { gte: Number(query.min_rating) },
+        },
+      });
+    }
+
     const page = Number(query.page || 1);
     const limit = Math.min(Number(query.limit || 20), 50);
     const from = (page - 1) * limit;
 
-    const sort = query.q
-      ? [{ _score: { order: 'desc' } }, { id: { order: 'asc' } }]
-      : [{ created_at: { order: 'desc' } }, { id: { order: 'desc' } }];
+    const sort = resolveOpenSearchSort(query.sort, Boolean(query.q), 'price_minor');
 
     const response = await client.search({
       index: servicesAlias,

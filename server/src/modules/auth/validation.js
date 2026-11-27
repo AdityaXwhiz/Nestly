@@ -9,6 +9,12 @@ export const registerSchema = z.object({
   role: z.enum(['CUSTOMER', 'HOST', 'PROVIDER'], {
     errorMap: () => ({ message: 'Role must be CUSTOMER, HOST, or PROVIDER' }),
   }),
+  first_name: z
+    .string()
+    .trim()
+    .min(1, 'First name cannot be empty')
+    .max(80, 'First name cannot exceed 80 characters')
+    .optional(),
 });
 
 export const loginSchema = z.object({

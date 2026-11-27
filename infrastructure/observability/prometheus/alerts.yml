@@ -86,6 +86,24 @@ groups:
           summary: Stale non-terminal booking sagas detected
           description: There are {{ $value }} non-terminal sagas stuck beyond stale threshold.
 
+      - alert: RefundsStuckPending
+        expr: max(nestly_refunds_stuck_pending_count) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Refunds stuck in PENDING status
+          description: There are {{ $value }} refunds stuck in PENDING beyond REFUND_STALE_SECONDS.
+
+      - alert: RefundsFailed
+        expr: max(nestly_refunds_failed_count) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Permanently failed refund requires operator intervention
+          description: "{{ $value }} refund(s) moved to permanent FAILED status; affected order(s) stay CANCELLING."
+
   - name: nestly-dependencies-and-targets
     rules:
       - alert: RedisDependencyDown

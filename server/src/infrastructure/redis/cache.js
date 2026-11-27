@@ -75,6 +75,25 @@ export async function del(key) {
 }
 
 /**
+ * Delete all keys matching a given prefix via cursor-based SCAN (e.g. moderation cache bust).
+ */
+export async function delByPrefix(prefix) {
+  if (!isRedisAvailable()) return;
+  try {
+    let cursor = '0';
+    do {
+      const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', `${prefix}*`, 'COUNT', 100);
+      cursor = nextCursor;
+      if (keys.length > 0) {
+        await redis.del(...keys);
+      }
+    } while (cursor !== '0');
+  } catch {
+    // Fail-open
+  }
+}
+
+/**
  * Cache-aside with stampede protection (single-flight mutex).
  * Losers retry the cache a fixed small number of times before falling back to PostgreSQL.
  *

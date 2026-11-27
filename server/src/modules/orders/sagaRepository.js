@@ -71,6 +71,21 @@ export const sagaRepository = {
     return res.rows[0] || null;
   },
 
+  async upsertCancellationSaga({ orderId, state = 'CANCELLING', step = 1, context = {} }, client = db) {
+    const query = `
+      INSERT INTO saga_instances (order_id, state, step, context)
+      VALUES ($1, $2, $3, $4::jsonb)
+      ON CONFLICT (order_id) DO UPDATE
+        SET state = EXCLUDED.state,
+            step = EXCLUDED.step,
+            context = EXCLUDED.context,
+            updated_at = now()
+      RETURNING *;
+    `;
+    const res = await client.query(query, [orderId, state, step, JSON.stringify(context)]);
+    return res.rows[0] || null;
+  },
+
   /**
    * Find unsettled sagas updated before a threshold, locking each row.
    */
@@ -79,7 +94,7 @@ export const sagaRepository = {
       SELECT s.*, o.hold_expires_at, o.status as order_status
       FROM saga_instances s
       JOIN orders o ON o.id = s.order_id
-      WHERE s.state NOT IN ('COMPLETED', 'FAILED')
+      WHERE s.state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
         AND s.updated_at <= now() - make_interval(secs => $1)
       ORDER BY s.updated_at ASC
       LIMIT $2

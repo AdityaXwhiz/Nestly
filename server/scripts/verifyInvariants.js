@@ -2,10 +2,15 @@ import { GetQueueAttributesCommand } from '@aws-sdk/client-sqs';
 import { pathToFileURL } from 'node:url';
 import { pool } from '../src/infrastructure/postgres.js';
 import { sqsClient, QUEUE_DEFINITIONS } from '../src/infrastructure/sqs/client.js';
+import { openSearchClient } from '../src/infrastructure/opensearch/client.js';
+import {
+  getPropertiesIndexAlias,
+  getServicesIndexAlias,
+} from '../src/infrastructure/opensearch/mappings.js';
 import { env } from '../src/config/env.js';
 
 /**
- * Evaluate all Step 13C database, payment-provider, and queue invariants once.
+ * Evaluate all Step 13C, Step 14A, Step 14B, and Step 14C database, payment-provider, search, and queue invariants once.
  * Returns { allPassed, results: Array<{ id, name, passed, count, detail, transient }> }.
  */
 export async function checkAllInvariants({
@@ -14,6 +19,9 @@ export async function checkAllInvariants({
   queues = QUEUE_DEFINITIONS,
   mockStatsUrl = `${env.PAYMENT_PROVIDER_URL.replace(/\/+$/, '')}/stats`,
   requireMockStats = process.env.ENABLE_MOCK_STATS === 'true' || process.argv.includes('--require-mock-stats'),
+  osClient = openSearchClient,
+  indexPrefix = env.OPENSEARCH_INDEX_PREFIX,
+  requireSearch = process.env.ENABLE_SEARCH_INVARIANTS === 'true',
   staleSeconds = env.SAGA_STALE_SECONDS,
 } = {}) {
   const results = [];
@@ -160,7 +168,7 @@ export async function checkAllInvariants({
     SELECT COUNT(*)::int AS cnt
     FROM payments
     WHERE provider_reference IS NOT NULL
-      AND status IN ('PROCESSING', 'SUCCESS', 'FAILED', 'REFUNDED');
+      AND status IN ('PROCESSING', 'SUCCESS', 'FAILED', 'PARTIALLY_REFUNDED', 'REFUNDED');
   `);
   const dbProviderCharges = dbProviderRes.rows[0].cnt;
   let mockStatsResult = {
@@ -254,7 +262,7 @@ export async function checkAllInvariants({
     `
       SELECT COUNT(*)::int AS cnt
       FROM saga_instances
-      WHERE state NOT IN ('COMPLETED', 'FAILED')
+      WHERE state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
         AND updated_at <= now() - make_interval(secs => $1);
     `,
     [staleSeconds],
@@ -310,6 +318,351 @@ export async function checkAllInvariants({
     count: totalDlqMessages,
     transient: true,
     detail: totalDlqMessages === 0 ? '0 DLQ messages' : `Non-empty DLQs: ${dlqDetails.join(', ')}`,
+  });
+
+  // 12. Cancelled orders never retain HELD, PAYMENT_PENDING, or CONFIRMED reservations (Step 14A)
+  const cancelledActiveRes = await dbPool.query(`
+    SELECT COUNT(*)::int AS cnt
+    FROM reservations r
+    JOIN order_items oi ON oi.id = r.order_item_id
+    JOIN orders o ON o.id = oi.order_id
+    LEFT JOIN saga_instances s ON s.order_id = o.id
+    WHERE r.status IN ('HELD', 'PAYMENT_PENDING', 'CONFIRMED')
+      AND (
+        o.status = 'CANCELLED'
+        OR (
+          o.status = 'CANCELLING'
+          AND COALESCE((s.context->'cancellation'->>'reservations_released')::boolean, false) = true
+        )
+      );
+  `);
+  const cancelledActiveCount = cancelledActiveRes.rows[0].cnt;
+  results.push({
+    id: 'cancelled_order_no_active_reservations',
+    name: 'Cancelled orders have zero active reservations',
+    passed: cancelledActiveCount === 0,
+    count: cancelledActiveCount,
+    transient: false,
+    detail:
+      cancelledActiveCount === 0
+        ? '0 active reservations on cancelled orders'
+        : `${cancelledActiveCount} active reservation(s) still held/confirmed on cancelled order`,
+  });
+
+  // 13. Refund totals never exceed payment amount and payment refund statuses match SUCCEEDED sums (Step 14A)
+  const refundConsistencyRes = await dbPool.query(`
+    WITH refund_sums AS (
+      SELECT
+        payment_id,
+        COALESCE(SUM(CASE WHEN status = 'SUCCEEDED' THEN amount_minor ELSE 0 END), 0)::bigint AS succeeded_minor,
+        COALESCE(SUM(CASE WHEN status IN ('PENDING', 'SUCCEEDED') THEN amount_minor ELSE 0 END), 0)::bigint AS reserved_minor
+      FROM refunds
+      GROUP BY payment_id
+    )
+    SELECT COUNT(*)::int AS cnt
+    FROM payments p
+    LEFT JOIN refund_sums rs ON rs.payment_id = p.id
+    WHERE COALESCE(rs.reserved_minor, 0) > p.amount_minor
+       OR (p.status = 'REFUNDED' AND COALESCE(rs.succeeded_minor, 0) <> p.amount_minor)
+       OR (
+            p.status = 'PARTIALLY_REFUNDED'
+            AND (COALESCE(rs.succeeded_minor, 0) <= 0 OR COALESCE(rs.succeeded_minor, 0) >= p.amount_minor)
+          )
+       OR (p.status = 'SUCCESS' AND COALESCE(rs.succeeded_minor, 0) > 0);
+  `);
+  const badRefundCount = refundConsistencyRes.rows[0].cnt;
+  results.push({
+    id: 'refund_totals_consistent_with_payments',
+    name: 'Refund sums never exceed payment amount and match payment statuses',
+    passed: badRefundCount === 0,
+    count: badRefundCount,
+    transient: false,
+    detail:
+      badRefundCount === 0
+        ? 'All payment refund totals consistent'
+        : `${badRefundCount} payment(s) have inconsistent refund sums or status`,
+  });
+
+  // 14. No orders stuck in CANCELLING past stale threshold (Step 14A)
+  const staleCancellingRes = await dbPool.query(
+    `
+      SELECT COUNT(*)::int AS cnt
+      FROM orders
+      WHERE status = 'CANCELLING'
+        AND updated_at <= now() - make_interval(secs => $1);
+    `,
+    [staleSeconds],
+  );
+  const staleCancellingCount = staleCancellingRes.rows[0].cnt;
+  results.push({
+    id: 'no_stale_cancelling_orders',
+    name: `No orders stuck in CANCELLING past stale threshold (${staleSeconds}s)`,
+    passed: staleCancellingCount === 0,
+    count: staleCancellingCount,
+    transient: true,
+    detail:
+      staleCancellingCount === 0
+        ? '0 stale CANCELLING orders'
+        : `${staleCancellingCount} order(s) stuck in CANCELLING beyond ${staleSeconds}s`,
+  });
+
+  // 15. Every SUSPENDED property/service is absent from the OpenSearch index (Step 14B)
+  const suspendedListingsRes = await dbPool.query(`
+    SELECT
+      ARRAY(SELECT id::text FROM properties WHERE status = 'SUSPENDED') AS prop_ids,
+      ARRAY(SELECT id::text FROM services WHERE status = 'SUSPENDED') AS svc_ids;
+  `);
+  const suspendedPropIds = suspendedListingsRes.rows[0]?.prop_ids || [];
+  const suspendedSvcIds = suspendedListingsRes.rows[0]?.svc_ids || [];
+
+  let searchSuspendedResult = {
+    id: 'suspended_listings_absent_from_search',
+    name: 'Every suspended listing is absent from the OpenSearch index',
+    passed: true,
+    count: 0,
+    transient: true,
+    detail: '0 suspended listings in PostgreSQL',
+  };
+
+  if (suspendedPropIds.length > 0 || suspendedSvcIds.length > 0) {
+    if (!osClient) {
+      searchSuspendedResult = {
+        ...searchSuspendedResult,
+        passed: !requireSearch,
+        count: requireSearch ? 1 : 0,
+        detail: requireSearch
+          ? 'OpenSearch disabled while ENABLE_SEARCH_INVARIANTS=true'
+          : 'skipped search index check (OpenSearch disabled)',
+      };
+    } else {
+      try {
+        let hitsFound = 0;
+        const countIdsInIndex = async (indexAlias, ids) => {
+          if (ids.length === 0) return 0;
+          try {
+            const osRes = await osClient.search({
+              index: indexAlias,
+              body: {
+                query: { ids: { values: ids } },
+                size: 0,
+              },
+            });
+            const hitsTotal = osRes.body ? osRes.body.hits?.total : osRes.hits?.total;
+            return typeof hitsTotal === 'object' ? Number(hitsTotal.value || 0) : Number(hitsTotal || 0);
+          } catch (err) {
+            if (err.meta?.statusCode === 404 || err.statusCode === 404) {
+              return 0;
+            }
+            throw err;
+          }
+        };
+
+        const propHits = await countIdsInIndex(
+          getPropertiesIndexAlias(indexPrefix),
+          suspendedPropIds,
+        );
+        const svcHits = await countIdsInIndex(
+          getServicesIndexAlias(indexPrefix),
+          suspendedSvcIds,
+        );
+        hitsFound = propHits + svcHits;
+
+        searchSuspendedResult = {
+          ...searchSuspendedResult,
+          passed: hitsFound === 0,
+          count: hitsFound,
+          detail:
+            hitsFound === 0
+              ? `0 suspended listing(s) present across OpenSearch aliases (${suspendedPropIds.length} prop, ${suspendedSvcIds.length} svc suspended)`
+              : `${hitsFound} suspended listing(s) still present in OpenSearch (properties=${propHits}, services=${svcHits})`,
+        };
+      } catch (err) {
+        searchSuspendedResult = {
+          ...searchSuspendedResult,
+          passed: !requireSearch,
+          count: requireSearch ? 1 : 0,
+          detail: requireSearch
+            ? `OpenSearch check failed: ${err.message}`
+            : `skipped OpenSearch check (unavailable: ${err.message})`,
+        };
+      }
+    }
+  }
+  results.push(searchSuspendedResult);
+
+  // 16. Every admin/moderation state in recent DB records has a matching audit_logs row and valid metadata (Step 14B)
+  const auditGapRes = await dbPool.query(`
+    SELECT
+      (
+        SELECT COUNT(*)::int
+        FROM users u
+        WHERE u.status = 'SUSPENDED'
+          AND NOT EXISTS (
+            SELECT 1 FROM audit_logs al
+            WHERE al.entity = 'USER'
+              AND al.entity_id = u.id
+              AND al.action = 'USER_SUSPEND'
+          )
+      ) AS missing_user_audits,
+      (
+        SELECT COUNT(*)::int
+        FROM properties p
+        WHERE p.status = 'SUSPENDED'
+          AND NOT EXISTS (
+            SELECT 1 FROM audit_logs al
+            WHERE al.entity = 'PROPERTY'
+              AND al.entity_id = p.id
+              AND al.action = 'PROPERTY_SUSPEND'
+          )
+      ) AS missing_prop_audits,
+      (
+        SELECT COUNT(*)::int
+        FROM services s
+        WHERE s.status = 'SUSPENDED'
+          AND NOT EXISTS (
+            SELECT 1 FROM audit_logs al
+            WHERE al.entity = 'SERVICE'
+              AND al.entity_id = s.id
+              AND al.action = 'SERVICE_SUSPEND'
+          )
+      ) AS missing_svc_audits,
+      (
+        SELECT COUNT(*)::int
+        FROM orders o
+        WHERE o.cancellation_reason = 'ADMIN'
+          AND NOT EXISTS (
+            SELECT 1 FROM audit_logs al
+            WHERE al.entity = 'ORDER'
+              AND al.entity_id = o.id
+              AND al.action = 'ORDER_CANCEL'
+          )
+      ) AS missing_admin_cancel_audits,
+      (
+        SELECT COUNT(*)::int
+        FROM audit_logs al
+        WHERE (al.actor_id IS NULL OR al.actor_role IS NULL OR al.request_id IS NULL)
+      ) AS malformed_audit_rows;
+  `);
+  const g = auditGapRes.rows[0];
+  const auditGapCount =
+    g.missing_user_audits +
+    g.missing_prop_audits +
+    g.missing_svc_audits +
+    g.missing_admin_cancel_audits +
+    g.malformed_audit_rows;
+  results.push({
+    id: 'admin_actions_have_audit_logs',
+    name: 'Every admin/moderation state change has a corresponding audit_logs row',
+    passed: auditGapCount === 0,
+    count: auditGapCount,
+    transient: false,
+    detail:
+      auditGapCount === 0
+        ? 'All suspended entities and admin cancellations have audit logs'
+        : `missing_user=${g.missing_user_audits}, missing_prop=${g.missing_prop_audits}, missing_svc=${g.missing_svc_audits}, missing_cancel=${g.missing_admin_cancel_audits}, malformed=${g.malformed_audit_rows}`,
+  });
+
+  // ------------------------------------------------------------------
+  // 17. Step 14C: rating_count & rating_sum match VISIBLE reviews on every listing
+  // ------------------------------------------------------------------
+  const reviewAggRes = await dbPool.query(`
+    WITH prop_agg AS (
+      SELECT p.id
+      FROM properties p
+      LEFT JOIN reviews r
+        ON r.resource_type = 'PROPERTY'
+       AND r.resource_id = p.id
+       AND r.status = 'VISIBLE'
+      GROUP BY p.id
+      HAVING p.rating_count <> COALESCE(COUNT(r.id), 0)::int
+          OR p.rating_sum <> COALESCE(SUM(r.rating), 0)::bigint
+    ),
+    svc_agg AS (
+      SELECT s.id
+      FROM services s
+      LEFT JOIN reviews r
+        ON r.resource_type = 'SERVICE'
+       AND r.resource_id = s.id
+       AND r.status = 'VISIBLE'
+      GROUP BY s.id
+      HAVING s.rating_count <> COALESCE(COUNT(r.id), 0)::int
+          OR s.rating_sum <> COALESCE(SUM(r.rating), 0)::bigint
+    )
+    SELECT (SELECT COUNT(*)::int FROM prop_agg) AS prop_mismatches,
+           (SELECT COUNT(*)::int FROM svc_agg) AS svc_mismatches
+  `);
+  const rAgg = reviewAggRes.rows[0] || { prop_mismatches: 0, svc_mismatches: 0 };
+  const reviewAggMismatches = Number(rAgg.prop_mismatches) + Number(rAgg.svc_mismatches);
+  results.push({
+    id: 'review_aggregates_consistent',
+    name: 'Listing rating_count and rating_sum equal VISIBLE reviews for every property and service',
+    passed: reviewAggMismatches === 0,
+    count: reviewAggMismatches,
+    transient: false,
+    detail:
+      reviewAggMismatches === 0
+        ? 'All property and service rating aggregates match visible reviews'
+        : `prop_mismatches=${rAgg.prop_mismatches}, svc_mismatches=${rAgg.svc_mismatches}`,
+  });
+
+  // ------------------------------------------------------------------
+  // 18. Step 14C: No review exists for non-CONFIRMED or future order items (+ HIDDEN audit check)
+  // ------------------------------------------------------------------
+  const ineligibleReviewsRes = await dbPool.query(`
+    SELECT COUNT(*)::int AS cnt
+    FROM reviews r
+    JOIN orders o ON o.id = r.order_id
+    JOIN order_items oi ON oi.id = r.order_item_id
+    WHERE o.status <> 'CONFIRMED'
+       OR upper(o.during) > now()
+       OR oi.order_id <> r.order_id
+       OR oi.resource_type <> r.resource_type
+       OR oi.resource_id <> r.resource_id
+       OR (
+         r.status = 'HIDDEN'
+         AND NOT EXISTS (
+           SELECT 1
+           FROM audit_logs al
+           WHERE al.entity = 'REVIEW'
+             AND al.entity_id = r.id
+             AND al.action = 'REVIEW_HIDE'
+         )
+       )
+  `);
+  const ineligibleReviewCount = Number(ineligibleReviewsRes.rows[0]?.cnt || 0);
+  results.push({
+    id: 'reviews_only_for_completed_confirmed_orders',
+    name: 'No review exists for non-CONFIRMED or incomplete bookings (and hidden reviews have audit logs)',
+    passed: ineligibleReviewCount === 0,
+    count: ineligibleReviewCount,
+    transient: false,
+    detail: `${ineligibleReviewCount} ineligible or unaudited hidden review(s)`,
+  });
+
+  // ------------------------------------------------------------------
+  // 19. Step 7b: Order event ownership & package quantity integrity
+  // ------------------------------------------------------------------
+  const eventPkgRes = await dbPool.query(`
+    SELECT (
+      SELECT COUNT(*)::int
+      FROM orders o
+      JOIN events e ON e.id = o.event_id
+      WHERE o.event_id IS NOT NULL
+        AND o.user_id <> e.customer_id
+    ) + (
+      SELECT COUNT(*)::int
+      FROM package_services ps
+      WHERE ps.quantity <= 0
+    ) AS cnt
+  `);
+  const eventPkgViolations = Number(eventPkgRes.rows[0]?.cnt || 0);
+  results.push({
+    id: 'event_package_order_integrity',
+    name: 'Orders linked to saved events match customer ownership and package quantities stay positive',
+    passed: eventPkgViolations === 0,
+    count: eventPkgViolations,
+    transient: false,
+    detail: `${eventPkgViolations} event/package integrity violation(s)`,
   });
 
   return {

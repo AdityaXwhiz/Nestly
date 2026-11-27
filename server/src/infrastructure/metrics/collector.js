@@ -15,6 +15,9 @@ import {
   paymentsStuckProcessingCount,
   paymentsStuckOldestAgeSeconds,
   sagasStaleNonTerminalCount,
+  refundsStuckPendingCount,
+  refundsStuckOldestAgeSeconds,
+  refundsFailedCount,
 } from './index.js';
 
 async function probeOpenSearch() {
@@ -77,7 +80,7 @@ export async function collectSchedulerGauges() {
   // 2. Database backlog & stuck entity gauges
   if (pgOk) {
     try {
-      const [outboxRes, stuckRes, sagaRes] = await Promise.all([
+      const [outboxRes, stuckRes, sagaRes, refundPendingRes, refundFailedRes] = await Promise.all([
         pool.query(`
           SELECT
             COUNT(*)::int AS unpublished_count,
@@ -101,12 +104,28 @@ export async function collectSchedulerGauges() {
             SELECT COUNT(*)::int AS stale_count
             FROM saga_instances s
             JOIN orders o ON o.id = s.order_id
-            WHERE s.state NOT IN ('COMPLETED', 'FAILED')
+            WHERE s.state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
               AND s.updated_at <= now() - make_interval(secs => $1)
               AND (s.state <> 'AWAITING_PAYMENT' OR o.hold_expires_at <= now());
           `,
           [env.SAGA_STALE_SECONDS],
         ),
+        pool.query(
+          `
+            SELECT
+              COUNT(*)::int AS pending_count,
+              COALESCE(EXTRACT(EPOCH FROM (now() - MIN(created_at))), 0)::float AS oldest_age_seconds
+            FROM refunds
+            WHERE status = 'PENDING'
+              AND created_at <= now() - make_interval(secs => $1);
+          `,
+          [env.REFUND_STALE_SECONDS],
+        ),
+        pool.query(`
+          SELECT COUNT(*)::int AS failed_count
+          FROM refunds
+          WHERE status = 'FAILED';
+        `),
       ]);
 
       outboxUnpublishedCount.set(outboxRes.rows[0]?.unpublished_count ?? 0);
@@ -120,6 +139,12 @@ export async function collectSchedulerGauges() {
       );
 
       sagasStaleNonTerminalCount.set(sagaRes.rows[0]?.stale_count ?? 0);
+
+      refundsStuckPendingCount.set(refundPendingRes.rows[0]?.pending_count ?? 0);
+      refundsStuckOldestAgeSeconds.set(
+        Math.max(0, refundPendingRes.rows[0]?.oldest_age_seconds ?? 0),
+      );
+      refundsFailedCount.set(refundFailedRes.rows[0]?.failed_count ?? 0);
     } catch (err) {
       logger.warn({ err: err.message }, 'Failed collecting DB backlog gauges');
     }

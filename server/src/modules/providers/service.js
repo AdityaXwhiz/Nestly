@@ -69,4 +69,8 @@ export const providersService = {
   async listActionsByOrderId(orderId, client = undefined) {
     return providersRepository.findActionsByOrderId(orderId, client);
   },
+
+  async cancelActionsByOrderId(orderId, client = undefined) {
+    return providersRepository.cancelActionsByOrderId(orderId, client);
+  },
 };

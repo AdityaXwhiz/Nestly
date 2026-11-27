@@ -5,7 +5,20 @@ export const ordersRepository = {
    * Insert an order and all its order items within a single database transaction.
    * Parameterized SQL only.
    */
-  async createOrderWithItems({ userId, status, totalAmountMinor, currency, during, guestCount, items }, client = db) {
+  async createOrderWithItems(
+    {
+      userId,
+      status,
+      totalAmountMinor,
+      currency,
+      during,
+      guestCount,
+      eventId = null,
+      packageId = null,
+      items,
+    },
+    client = db,
+  ) {
     const orderSql = `
       INSERT INTO orders (
         user_id,
@@ -13,9 +26,11 @@ export const ordersRepository = {
         total_amount_minor,
         currency,
         during,
-        guest_count
+        guest_count,
+        event_id,
+        package_id
       )
-      VALUES ($1, $2, $3, $4, $5::tstzrange, $6)
+      VALUES ($1, $2, $3, $4, $5::tstzrange, $6, $7, $8)
       RETURNING *;
     `;
 
@@ -26,6 +41,8 @@ export const ordersRepository = {
       currency,
       during,
       guestCount,
+      eventId,
+      packageId,
     ]);
     const order = orderRes.rows[0];
 
@@ -102,17 +119,34 @@ export const ordersRepository = {
    * fromStatus can be a string or array of allowed current statuses.
    * Returns updated row if transition succeeded from fromStatus; null otherwise.
    */
-  async updateStatusGuarded(id, fromStatus, toStatus, { holdExpiresAt = null } = {}, client = db) {
+  async updateStatusGuarded(
+    id,
+    fromStatus,
+    toStatus,
+    { holdExpiresAt = null, cancelledAt = null, cancellationReason = null, cancellationTier = null } = {},
+    client = db,
+  ) {
     const fromStatuses = Array.isArray(fromStatus) ? fromStatus : [fromStatus];
     const sql = `
       UPDATE orders
       SET status = $1,
           hold_expires_at = COALESCE($2, hold_expires_at),
+          cancelled_at = COALESCE($3, cancelled_at),
+          cancellation_reason = COALESCE($4, cancellation_reason),
+          cancellation_tier = COALESCE($5, cancellation_tier),
           updated_at = now()
-      WHERE id = $3 AND status = ANY($4)
+      WHERE id = $6 AND status = ANY($7)
       RETURNING *;
     `;
-    const res = await client.query(sql, [toStatus, holdExpiresAt, id, fromStatuses]);
+    const res = await client.query(sql, [
+      toStatus,
+      holdExpiresAt,
+      cancelledAt,
+      cancellationReason,
+      cancellationTier,
+      id,
+      fromStatuses,
+    ]);
     return res.rows[0] || null;
   },
 
@@ -124,15 +158,30 @@ export const ordersRepository = {
   },
 
   /**
-   * List orders paginated, newest first. If userId is provided, filters by user_id.
+   * List orders paginated, newest first, with optional user/status/date filters.
    */
-  async listOrders({ userId = null, limit = 20, offset = 0 } = {}, client = db) {
+  async listOrders(
+    { userId = null, status = null, from = null, to = null, limit = 20, offset = 0 } = {},
+    client = db,
+  ) {
     const whereClauses = [];
     const params = [];
 
     if (userId) {
       params.push(userId);
       whereClauses.push(`user_id = $${params.length}`);
+    }
+    if (status) {
+      params.push(status);
+      whereClauses.push(`status = $${params.length}`);
+    }
+    if (from) {
+      params.push(from);
+      whereClauses.push(`created_at >= $${params.length}`);
+    }
+    if (to) {
+      params.push(to);
+      whereClauses.push(`created_at <= $${params.length}`);
     }
 
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
@@ -158,5 +207,28 @@ export const ordersRepository = {
       orders: listRes.rows,
       total,
     };
+  },
+
+  /**
+   * Look up a single order item with its parent order row locked for update
+   * so concurrent review creation checks order status and end time safely.
+   */
+  async findOrderItemWithOrderForReview(orderItemId, client = db) {
+    const res = await client.query(
+      `SELECT oi.id,
+              oi.order_id,
+              oi.resource_type,
+              oi.resource_id,
+              oi.title,
+              o.user_id AS order_user_id,
+              o.status AS order_status,
+              upper(o.during) AS booking_ends_at
+       FROM order_items oi
+       JOIN orders o ON o.id = oi.order_id
+       WHERE oi.id = $1
+       FOR UPDATE OF o`,
+      [orderItemId],
+    );
+    return res.rows[0] || null;
   },
 };

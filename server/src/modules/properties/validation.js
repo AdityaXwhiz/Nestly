@@ -1,4 +1,11 @@
 import { z } from 'zod';
+import { eventTypeSchema } from '../../config/eventTypes.js';
+
+const supportedEventTypesField = z
+  .array(eventTypeSchema)
+  .max(7)
+  .transform((vals) => [...new Set(vals)])
+  .optional();
 
 export const propertyIdParamSchema = z.object({
   id: z.string().uuid('Invalid property ID format'),
@@ -38,6 +45,7 @@ export const createPropertySchema = z.object({
   amenities: z
     .array(z.string().trim().min(1, 'Amenity name cannot be empty'))
     .optional(),
+  supported_event_types: supportedEventTypesField,
 });
 
 export const updatePropertySchema = z.object({
@@ -79,6 +87,7 @@ export const updatePropertySchema = z.object({
   amenities: z
     .array(z.string().trim().min(1, 'Amenity name cannot be empty'))
     .optional(),
+  supported_event_types: supportedEventTypesField,
 });
 
 export const listPropertiesQuerySchema = z.object({
@@ -106,6 +115,11 @@ export const listPropertiesQuerySchema = z.object({
     .optional()
     .transform((val) => (val ? parseInt(val, 10) : undefined))
     .pipe(z.number().int().nonnegative().optional()),
+  min_rating: z.coerce.number().min(1).max(5).optional(),
+  event_type: eventTypeSchema.optional(),
+  sort: z
+    .enum(['relevance', 'newest', 'rating', 'rating_desc', 'rating_asc', 'price_asc', 'price_desc'])
+    .optional(),
 });
 
 export const imageUploadUrlSchema = z.object({

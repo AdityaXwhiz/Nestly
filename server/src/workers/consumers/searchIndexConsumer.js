@@ -3,6 +3,7 @@ import { openSearchClient } from '../../infrastructure/opensearch/client.js';
 import {
   getPropertiesIndexAlias,
   getServicesIndexAlias,
+  computeRatingAvg,
 } from '../../infrastructure/opensearch/mappings.js';
 import { propertiesService } from '../../modules/properties/service.js';
 import { propertiesRepository } from '../../modules/properties/repository.js';
@@ -36,17 +37,26 @@ export function createSearchIndexConsumer({
       if (eventType.startsWith('property.')) {
         const property = await propertiesService.findPropertyInternal(aggregateId);
 
-        // If hard-deleted from DB, delete from OpenSearch index
-        if (!property) {
-          logger.info({ propertyId: aggregateId }, 'Property not found in DB; deleting from search index');
+        // If hard-deleted, SUSPENDED, or DELETED from DB, ensure absent from search index
+        if (!property || property.status === 'SUSPENDED' || property.status === 'DELETED') {
+          logger.info(
+            { propertyId: aggregateId, status: property?.status || 'MISSING' },
+            'Property absent/suspended/deleted; removing from search index',
+          );
           try {
             await client.delete({
               index: propertiesAlias,
               id: aggregateId,
+              ...(property?.version ? { version: Number(property.version), version_type: 'external_gte' } : {}),
             });
           } catch (err) {
-            if (err.meta?.statusCode === 404 || err.statusCode === 404) {
-              // Document already gone
+            if (
+              err.meta?.statusCode === 404 ||
+              err.statusCode === 404 ||
+              err.meta?.statusCode === 409 ||
+              err.statusCode === 409 ||
+              err.message?.includes('version_conflict_engine_exception')
+            ) {
               return;
             }
             throw err;
@@ -75,7 +85,11 @@ export function createSearchIndexConsumer({
           currency: property.currency,
           status: property.status,
           amenities,
+          supported_event_types: property.supported_event_types || [],
           cover_image_url: coverImageUrl,
+          rating_sum: Number(property.rating_sum || 0),
+          rating_count: Number(property.rating_count || 0),
+          rating_avg: computeRatingAvg(property.rating_sum, property.rating_count),
           version: Number(property.version || 1),
           created_at: property.created_at,
           updated_at: property.updated_at,
@@ -113,16 +127,26 @@ export function createSearchIndexConsumer({
       if (eventType.startsWith('service.')) {
         const service = await servicesRepository.findById(aggregateId);
 
-        // If hard-deleted from DB, delete from OpenSearch index
-        if (!service) {
-          logger.info({ serviceId: aggregateId }, 'Service not found in DB; deleting from search index');
+        // If hard-deleted, SUSPENDED, or DELETED from DB, ensure absent from search index
+        if (!service || service.status === 'SUSPENDED' || service.status === 'DELETED') {
+          logger.info(
+            { serviceId: aggregateId, status: service?.status || 'MISSING' },
+            'Service absent/suspended/deleted; removing from search index',
+          );
           try {
             await client.delete({
               index: servicesAlias,
               id: aggregateId,
+              ...(service?.version ? { version: Number(service.version), version_type: 'external_gte' } : {}),
             });
           } catch (err) {
-            if (err.meta?.statusCode === 404 || err.statusCode === 404) {
+            if (
+              err.meta?.statusCode === 404 ||
+              err.statusCode === 404 ||
+              err.meta?.statusCode === 409 ||
+              err.statusCode === 409 ||
+              err.message?.includes('version_conflict_engine_exception')
+            ) {
               return;
             }
             throw err;
@@ -143,6 +167,9 @@ export function createSearchIndexConsumer({
           duration_minutes: service.duration_minutes ? Number(service.duration_minutes) : null,
           capacity: service.capacity ? Number(service.capacity) : null,
           status: service.status,
+          rating_sum: Number(service.rating_sum || 0),
+          rating_count: Number(service.rating_count || 0),
+          rating_avg: computeRatingAvg(service.rating_sum, service.rating_count),
           version: Number(service.version || 1),
           created_at: service.created_at,
           updated_at: service.updated_at,

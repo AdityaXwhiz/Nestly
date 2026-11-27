@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { eventTypeSchema } from '../../config/eventTypes.js';
 
 const propertiesBaseSchema = z
   .object({
@@ -19,6 +20,11 @@ const propertiesBaseSchema = z
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean);
       }),
+    min_rating: z.coerce.number().min(1).max(5).optional(),
+    event_type: eventTypeSchema.optional(),
+    sort: z
+      .enum(['relevance', 'newest', 'rating', 'rating_desc', 'rating_asc', 'price_asc', 'price_desc'])
+      .optional(),
     limit: z.coerce.number().int().min(1).max(50).default(20),
     page: z.coerce.number().int().min(1).default(1),
   })
@@ -37,6 +43,10 @@ const servicesBaseSchema = z
     q: z.string().trim().max(100).optional(),
     category: z.string().trim().max(50).optional(),
     max_price: z.coerce.number().int().positive().optional(),
+    min_rating: z.coerce.number().min(1).max(5).optional(),
+    sort: z
+      .enum(['relevance', 'newest', 'rating', 'rating_desc', 'rating_asc', 'price_asc', 'price_desc'])
+      .optional(),
     limit: z.coerce.number().int().min(1).max(50).default(20),
     page: z.coerce.number().int().min(1).default(1),
   })
