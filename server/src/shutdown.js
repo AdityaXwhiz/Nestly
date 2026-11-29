@@ -7,6 +7,7 @@ export function createGracefulShutdown({
   server,
   metricsServer = null,
   realtime = null,
+  hostedRuntime = null,
   app,
   pool,
   redis,
@@ -45,6 +46,9 @@ export function createGracefulShutdown({
       }
 
       try {
+        if (hostedRuntime?.stop) {
+          await hostedRuntime.stop().catch(() => {});
+        }
         if (metricsServer?.close) {
           await new Promise((resolve) => metricsServer.close(() => resolve()));
           metricsServer.closeIdleConnections?.();

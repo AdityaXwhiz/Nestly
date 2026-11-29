@@ -29,7 +29,8 @@
     "pretest": "node --import ./test/setup/testEnv.js scripts/setupTestEnv.js",
     "db:test:setup": "node --import ./test/setup/testEnv.js scripts/setupTestEnv.js",
     "db:reset-demo": "node scripts/resetDemo.js",
-    "db:e2e:reset": "node scripts/resetE2e.js"
+    "db:e2e:reset": "node scripts/resetE2e.js",
+    "hosted:seed": "node scripts/hostedSeed.js"
   },
   "keywords": [],
   "license": "MIT",

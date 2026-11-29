@@ -33,7 +33,7 @@ class RealtimeBroker {
   }
 
   async ensureSubscriber() {
-    if (!isRedisAvailable()) return;
+    if (!env.REDIS_URL || !isRedisAvailable()) return;
     if (this.subscriberReady || this.subscriberStarting) return;
 
     this.subscriberStarting = (async () => {

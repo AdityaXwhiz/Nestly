@@ -449,7 +449,7 @@ export function startWorker({
     if (closePoolOnStop || exitProcess) {
       await Promise.allSettled([
         pool.end().catch(() => {}),
-        redis.status !== 'end' ? redis.quit().catch(() => {}) : Promise.resolve(),
+        redis && redis.status !== 'end' ? redis.quit().catch(() => {}) : Promise.resolve(),
       ]);
     }
 

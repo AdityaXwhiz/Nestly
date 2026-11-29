@@ -243,6 +243,12 @@ Run the full containerized stack (Postgres, Redis, ElasticMQ, MinIO, OpenSearch,
    docker compose --env-file .env.prod -f docker-compose.prod.yml down
    ```
 
+### Option C: Free Cloud Hosting (Zero Credit Card — Supabase + Render)
+
+For a live public HTTPS deployment with zero credit card required, Nestly includes a single-container hosted mode (`Dockerfile.hosted`, serving the React SPA and Express API from the same origin with `SERVE_CLIENT=true`, `HOSTED_SINGLE_PROCESS=true`, and `AUTO_MIGRATE=true`):
+- Follow the step-by-step walkthrough in [docs/DEPLOY_FREE.md](docs/DEPLOY_FREE.md) (Supabase Free PostgreSQL + S3-compatible Storage + Render Free Web Service, optional Upstash Redis).
+- One-time catalog & WebP photo seeding against Supabase: `npm --prefix server run hosted:seed`.
+
 ### Demo Accounts, Catalog Seed & Admin Bootstrap
 
 > **Demo Data Only:** All seeded accounts, venues, services, packages, bookings, notifications, and reviews created by `npm --prefix server run seed:demo` (refuses `NODE_ENV=production`) are synthetic demonstration fixtures for local development and evaluation. Seed photography is licensed under the free Unsplash License and attributed in [server/seed-assets/CREDITS.md](server/seed-assets/CREDITS.md).

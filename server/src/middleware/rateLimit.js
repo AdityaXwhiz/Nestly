@@ -1,4 +1,4 @@
-import { redis } from '../infrastructure/redis.js';
+import { redis, isRedisConfigured } from '../infrastructure/redis.js';
 import { env } from '../config/env.js';
 import { AppError } from '../errors/AppError.js';
 
@@ -31,6 +31,10 @@ export function rateLimit(options = {}) {
   const windowSec = options.windowSec || env.RATE_LIMIT_AUTH_WINDOW_SEC;
 
   return async (req, res, next) => {
+    if (!isRedisConfigured || !redis) {
+      return next();
+    }
+
     const max =
       process.env.NODE_ENV === 'test' && testMaxOverrides.has(scope)
         ? testMaxOverrides.get(scope)

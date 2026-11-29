@@ -22,6 +22,8 @@ export function buildPgPoolConfig(envConfig = env) {
     };
     if (envConfig.DB_SSL_CA_PATH) {
       config.ssl.ca = fs.readFileSync(envConfig.DB_SSL_CA_PATH, 'utf8');
+    } else if (envConfig.DB_SSL_CA_BASE64) {
+      config.ssl.ca = Buffer.from(envConfig.DB_SSL_CA_BASE64, 'base64').toString('utf8');
     }
   }
 

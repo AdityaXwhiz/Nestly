@@ -90,19 +90,29 @@ const envSchema = z.object({
     z.string().min(1).optional(),
   ),
 
+  DB_SSL_CA_BASE64: z.preprocess(
+    emptyToUndefined,
+    z.string().min(1).optional(),
+  ),
+
   DB_POOL_MAX: z
     .string()
     .transform(Number)
     .pipe(z.number().int().positive())
     .default('10'),
 
-  REDIS_URL: z
-    .string()
-    .url()
-    .refine(
-      (v) => v.startsWith('redis://') || v.startsWith('rediss://'),
-      'Must be a redis:// or rediss:// connection string',
-    ),
+  REDIS_URL: z.preprocess(
+    disabledOrUrl,
+    z
+      .string()
+      .url()
+      .refine(
+        (v) => v.startsWith('redis://') || v.startsWith('rediss://'),
+        'Must be a redis:// or rediss:// connection string',
+      )
+      .nullable()
+      .optional(),
+  ),
 
   LOG_LEVEL: z
     .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace'])
@@ -388,6 +398,41 @@ const envSchema = z.object({
       .default('false')
       .transform((v) => v === 'true' || v === '1'),
   ),
+
+  // Optional hosted single-container flags (disabled by default; zero impact on local/AWS)
+  SERVE_CLIENT: z.preprocess(
+    emptyToUndefined,
+    z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+  ),
+
+  CLIENT_DIST_DIR: z.preprocess(
+    emptyToUndefined,
+    z.string().min(1).optional(),
+  ),
+
+  HOSTED_SINGLE_PROCESS: z.preprocess(
+    emptyToUndefined,
+    z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+  ),
+
+  AUTO_MIGRATE: z.preprocess(
+    emptyToUndefined,
+    z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+  ),
+
+  RENDER_EXTERNAL_URL: z.preprocess(
+    emptyToUndefined,
+    z.string().url().optional(),
+  ),
 }).superRefine((data, ctx) => {
   if (data.NODE_ENV === 'production') {
     const isWeakSecret = (val) => {
@@ -446,25 +491,41 @@ const envSchema = z.object({
       });
     }
   }
-}).transform((data) => ({
-  ...data,
-  COOKIE_SECURE: data.COOKIE_SECURE !== undefined ? data.COOKIE_SECURE : data.NODE_ENV === 'production',
-  PAYMENT_PROVIDER: data.PAYMENT_PROVIDER || 'mock',
-  S3_PUBLIC_ENDPOINT: data.S3_PUBLIC_ENDPOINT || data.S3_ENDPOINT,
-  OPENSEARCH_ENDPOINT:
-    data.OPENSEARCH_ENDPOINT !== undefined
-      ? data.OPENSEARCH_ENDPOINT
-      : data.NODE_ENV === 'production'
-        ? null
-        : 'http://localhost:9200',
-  // AWS key defaults apply ONLY in non-production when SQS_ENDPOINT or S3_ENDPOINT is set
-  AWS_ACCESS_KEY_ID:
-    data.AWS_ACCESS_KEY_ID ||
-    (data.NODE_ENV !== 'production' && (data.SQS_ENDPOINT || data.S3_ENDPOINT) ? 'nestly_local_key' : undefined),
-  AWS_SECRET_ACCESS_KEY:
-    data.AWS_SECRET_ACCESS_KEY ||
-    (data.NODE_ENV !== 'production' && (data.SQS_ENDPOINT || data.S3_ENDPOINT) ? 'nestly_local_secret' : undefined),
-}));
+}).transform((data) => {
+  const corsOrigins = [...data.CORS_ORIGINS];
+  if (data.RENDER_EXTERNAL_URL) {
+    try {
+      const renderOrigin = new URL(data.RENDER_EXTERNAL_URL).origin;
+      if (!corsOrigins.includes(renderOrigin)) {
+        corsOrigins.push(renderOrigin);
+      }
+    } catch {
+      // Ignore malformed RENDER_EXTERNAL_URL
+    }
+  }
+
+  return {
+    ...data,
+    CORS_ORIGINS: corsOrigins,
+    REDIS_URL: data.REDIS_URL ?? null,
+    COOKIE_SECURE: data.COOKIE_SECURE !== undefined ? data.COOKIE_SECURE : data.NODE_ENV === 'production',
+    PAYMENT_PROVIDER: data.PAYMENT_PROVIDER || 'mock',
+    S3_PUBLIC_ENDPOINT: data.S3_PUBLIC_ENDPOINT || data.S3_ENDPOINT,
+    OPENSEARCH_ENDPOINT:
+      data.OPENSEARCH_ENDPOINT !== undefined
+        ? data.OPENSEARCH_ENDPOINT
+        : data.NODE_ENV === 'production'
+          ? null
+          : 'http://localhost:9200',
+    // AWS key defaults apply ONLY in non-production when SQS_ENDPOINT or S3_ENDPOINT is set
+    AWS_ACCESS_KEY_ID:
+      data.AWS_ACCESS_KEY_ID ||
+      (data.NODE_ENV !== 'production' && (data.SQS_ENDPOINT || data.S3_ENDPOINT) ? 'nestly_local_key' : undefined),
+    AWS_SECRET_ACCESS_KEY:
+      data.AWS_SECRET_ACCESS_KEY ||
+      (data.NODE_ENV !== 'production' && (data.SQS_ENDPOINT || data.S3_ENDPOINT) ? 'nestly_local_secret' : undefined),
+  };
+});
 
 export function parseEnv(rawEnv = process.env) {
   return envSchema.safeParse(rawEnv);

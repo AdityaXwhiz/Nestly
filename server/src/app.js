@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
@@ -11,7 +14,7 @@ import { authZ } from './middleware/authZ.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { AppError } from './errors/AppError.js';
 import { pingPostgres } from './infrastructure/postgres.js';
-import { pingRedis } from './infrastructure/redis.js';
+import { pingRedis, isRedisConfigured } from './infrastructure/redis.js';
 
 import authRoutes from './modules/auth/routes.js';
 import usersRoutes from './modules/users/routes.js';
@@ -35,6 +38,110 @@ import discoverRoutes from './modules/discover/routes.js';
 import messagesRoutes from './modules/messages/routes.js';
 import realtimeRoutes from './modules/messages/realtimeRoutes.js';
 
+const __appDir = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_CLIENT_DIST_DIR = path.resolve(__appDir, '../../..', 'client/dist');
+
+function safeOrigin(rawUrl) {
+  if (!rawUrl) return null;
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+export function buildHostedHelmetOptions(envConfig = env) {
+  const imgSources = new Set(["'self'", 'data:', 'blob:', 'https://*.tile.openstreetmap.org']);
+  const connectSources = new Set(["'self'"]);
+
+  const mediaOrigin = safeOrigin(envConfig.MEDIA_PUBLIC_BASE_URL);
+  const s3PublicOrigin = safeOrigin(envConfig.S3_PUBLIC_ENDPOINT);
+  const s3Origin = safeOrigin(envConfig.S3_ENDPOINT);
+
+  if (mediaOrigin) {
+    imgSources.add(mediaOrigin);
+    connectSources.add(mediaOrigin);
+  }
+  if (s3PublicOrigin) {
+    imgSources.add(s3PublicOrigin);
+    connectSources.add(s3PublicOrigin);
+  }
+  if (s3Origin) {
+    connectSources.add(s3Origin);
+  }
+
+  const directives = {
+    defaultSrc: ["'self'"],
+    scriptSrc: ["'self'"],
+    styleSrc: ["'self'", "'unsafe-inline'"],
+    imgSrc: [...imgSources],
+    connectSrc: [...connectSources],
+    fontSrc: ["'self'", 'data:'],
+    objectSrc: ["'none'"],
+    baseUri: ["'self'"],
+    frameAncestors: ["'self'"],
+    upgradeInsecureRequests:
+      envConfig.NODE_ENV === 'production' && envConfig.COOKIE_SECURE ? [] : null,
+  };
+
+  return {
+    contentSecurityPolicy: { directives },
+    crossOriginEmbedderPolicy: false,
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+  };
+}
+
+export function mountClientStatic(targetApp, { clientDistDir = env.CLIENT_DIST_DIR || DEFAULT_CLIENT_DIST_DIR } = {}) {
+  const resolvedDist = path.resolve(clientDistDir);
+  const indexHtmlPath = path.join(resolvedDist, 'index.html');
+
+  // Dynamic runtime configuration consumed by client/index.html
+  targetApp.get('/config.js', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.send('window.__NESTLY_CONFIG__ = { API_BASE_URL: "/api/v1" };\n');
+  });
+
+  // Content-hashed Vite bundles get immutable 1-year caching
+  targetApp.use(
+    '/assets',
+    express.static(path.join(resolvedDist, 'assets'), {
+      immutable: true,
+      maxAge: '1y',
+      index: false,
+    }),
+  );
+
+  // Public static files (favicon.svg, robots.txt, etc.)
+  targetApp.use(
+    express.static(resolvedDist, {
+      index: false,
+      maxAge: '1h',
+    }),
+  );
+
+  // Express 5 safe SPA fallback for non-API GET/HEAD routes
+  targetApp.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return next();
+    }
+    if (
+      req.path === '/api' ||
+      req.path.startsWith('/api/') ||
+      req.path === '/healthz' ||
+      req.path === '/readyz' ||
+      req.path === '/metrics'
+    ) {
+      return next();
+    }
+    if (!fs.existsSync(indexHtmlPath)) {
+      return next();
+    }
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return res.sendFile(indexHtmlPath);
+  });
+}
+
 export function parseTrustProxy(val) {
   if (!val || val === 'false') return false;
   if (val === 'true') return true;
@@ -48,7 +155,7 @@ app.set('trust proxy', parseTrustProxy(env.TRUST_PROXY));
 app.locals.isShuttingDown = false;
 
 // --------------- Global middleware ---------------
-app.use(helmet());
+app.use(env.SERVE_CLIENT ? helmet(buildHostedHelmetOptions(env)) : helmet());
 
 const allowedOrigins = new Set(env.CORS_ORIGINS);
 app.use(
@@ -87,6 +194,15 @@ app.get('/healthz', (_req, res) => {
 app.get('/readyz', async (req, res) => {
   if (app.locals.isShuttingDown) {
     return res.status(503).json({ status: 'shutting_down', postgres: false, redis: false });
+  }
+
+  if (!isRedisConfigured) {
+    const pg = await pingPostgres();
+    const status = pg ? 'ok' : 'degraded';
+    const code = pg ? 200 : 503;
+    const body = { status, postgres: pg, redis: 'disabled' };
+    req.log.info(body, 'readiness check');
+    return res.status(code).json(body);
   }
 
   const [pg, rd] = await Promise.all([pingPostgres(), pingRedis()]);
@@ -135,6 +251,11 @@ app.use('/api/v1/provider', providerDashboardRoutes);
 app.use('/api/v1/discover', discoverRoutes);
 app.use('/api/v1/messages', messagesRoutes);
 app.use('/api/v1/realtime', realtimeRoutes);
+
+// --------------- Optional Built React SPA Static Serving (SERVE_CLIENT=true) ---------------
+if (env.SERVE_CLIENT) {
+  mountClientStatic(app);
+}
 
 // --------------- 404 handler ---------------
 app.use((_req, _res, next) => {

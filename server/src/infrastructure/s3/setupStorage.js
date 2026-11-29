@@ -73,13 +73,21 @@ export async function setupStorage({
     ],
   };
 
-  await client.send(
-    new PutBucketPolicyCommand({
-      Bucket: bucketName,
-      Policy: JSON.stringify(policy),
-    }),
-  );
-  console.log(`[storage:setup] Bucket policy applied. Private prefix: uploads/pending/*, Public prefixes: properties/*, services/*, avatars/*`);
+  try {
+    await client.send(
+      new PutBucketPolicyCommand({
+        Bucket: bucketName,
+        Policy: JSON.stringify(policy),
+      }),
+    );
+    console.log(`[storage:setup] Bucket policy applied. Private prefix: uploads/pending/*, Public prefixes: properties/*, services/*, avatars/*`);
+  } catch (err) {
+    if (err.name === 'NotImplemented' || err.Code === 'NotImplemented' || err.$metadata?.httpStatusCode === 501) {
+      console.log(`[storage:setup] Note: Per-bucket policy API not supported by endpoint (ensure bucket "${bucketName}" is marked Public in your storage provider dashboard). Skipping.`);
+    } else {
+      throw err;
+    }
+  }
 }
 
 // Direct script execution

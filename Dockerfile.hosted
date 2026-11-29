@@ -1,0 +1,53 @@
+# syntax=docker/dockerfile:1
+#
+# Single-container free cloud hosting image for Nestly (Render Free Web Service / PaaS).
+# Serves the built React SPA and Express API from the SAME origin so httpOnly SameSite=Lax
+# refresh cookies (nestly_rt) and live SSE messaging (/api/v1/realtime/stream) work natively,
+# with an embedded loopback Test Mode payment provider and gentle in-process schedulers.
+
+# Stage 1: Build static React + Vite SPA bundle
+FROM node:22.14.0-alpine AS client-builder
+WORKDIR /app/client
+
+COPY client/package.json client/package-lock.json ./
+RUN npm ci
+
+COPY client/ ./
+RUN npm run build
+
+# Stage 2: Install production-only server dependencies
+FROM node:22.14.0-alpine AS server-deps
+WORKDIR /app/server
+
+COPY server/package.json server/package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+
+# Stage 3: Minimal non-root runtime image
+FROM node:22.14.0-alpine AS runner
+WORKDIR /app/server
+
+ENV NODE_ENV=production \
+    PORT=10000 \
+    TRUST_PROXY=1 \
+    SERVE_CLIENT=true \
+    CLIENT_DIST_DIR=/app/client/dist \
+    HOSTED_SINGLE_PROCESS=true \
+    AUTO_MIGRATE=true \
+    PUBLISHER=log \
+    PAYMENT_PROVIDER=mock \
+    PAYMENT_PROVIDER_URL=http://127.0.0.1:3001 \
+    DB_POOL_MAX=5 \
+    OPENSEARCH_ENDPOINT=disabled
+
+COPY --from=server-deps --chown=node:node /app/server/node_modules ./node_modules
+COPY --chown=node:node server/package.json ./
+COPY --chown=node:node server/src ./src
+COPY --chown=node:node server/migrations ./migrations
+COPY --chown=node:node server/scripts ./scripts
+COPY --from=client-builder --chown=node:node /app/client/dist /app/client/dist
+
+USER node
+EXPOSE 10000
+
+# Exec form ensures node is PID 1 so SIGTERM triggers graceful draining
+CMD ["node", "src/server.js"]

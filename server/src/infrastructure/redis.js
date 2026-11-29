@@ -3,19 +3,25 @@ import { env } from '../config/env.js';
 
 let redisDisabledForTesting = false;
 
-export const redis = new Redis(env.REDIS_URL, {
-  connectTimeout: 2000,
-  commandTimeout: 1500,
-  maxRetriesPerRequest: 1,
-  lazyConnect: true,
-  retryStrategy: (times) => {
-    // Reconnect with bounded backoff up to 2 seconds so recovery is automatic
-    return Math.min(times * 100, 2000);
-  },
-});
+export const isRedisConfigured = Boolean(env.REDIS_URL);
 
-// Suppress unhandled error events so an unreachable Redis does not crash the Node process
-redis.on('error', () => {});
+export const redis = isRedisConfigured
+  ? new Redis(env.REDIS_URL, {
+      connectTimeout: 2000,
+      commandTimeout: 1500,
+      maxRetriesPerRequest: 1,
+      lazyConnect: true,
+      retryStrategy: (times) => {
+        // Reconnect with bounded backoff up to 2 seconds so recovery is automatic
+        return Math.min(times * 100, 2000);
+      },
+    })
+  : null;
+
+if (redis) {
+  // Suppress unhandled error events so an unreachable Redis does not crash the Node process
+  redis.on('error', () => {});
+}
 
 /**
  * Toggle Redis availability for testing.
@@ -31,7 +37,7 @@ export function setRedisDisabledForTesting(disabled) {
  * Decides whether Redis can be safely used.
  */
 export function isRedisAvailable() {
-  if (redisDisabledForTesting) {
+  if (!redis || redisDisabledForTesting) {
     return false;
   }
   return ['ready', 'connect', 'connecting', 'wait'].includes(redis.status);
@@ -42,7 +48,7 @@ export function isRedisAvailable() {
  * Resolves true if Redis is reachable, false otherwise.
  */
 export async function pingRedis() {
-  if (redisDisabledForTesting) {
+  if (!redis || redisDisabledForTesting) {
     return false;
   }
   try {

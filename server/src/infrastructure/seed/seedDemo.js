@@ -63,6 +63,8 @@ async function loadSeedAssetBuffers(filenames) {
   return processedSeedAssetsCache;
 }
 
+let s3UploadStats = { ok: 0, failed: 0, firstError: null };
+
 async function uploadImageToS3({ key, buffer, s3 = s3Client, bucket = env.S3_BUCKET }) {
   if (!s3) return;
   try {
@@ -75,7 +77,12 @@ async function uploadImageToS3({ key, buffer, s3 = s3Client, bucket = env.S3_BUC
         CacheControl: 'public, max-age=31536000, immutable',
       }),
     );
-  } catch {
+    s3UploadStats.ok += 1;
+  } catch (err) {
+    s3UploadStats.failed += 1;
+    if (!s3UploadStats.firstError) {
+      s3UploadStats.firstError = err?.message || String(err);
+    }
     // Non-fatal in unit tests where MinIO may be mocked/unreachable; storage URLs still remain deterministic
   }
 }
@@ -92,6 +99,7 @@ export async function runDemoSeed({ client = db, s3 = s3Client } = {}) {
     throw new Error('Refusing to run seed:demo in production environment');
   }
 
+  s3UploadStats = { ok: 0, failed: 0, firstError: null };
   console.log('[seed:demo] Starting idempotent Phase F0 demo catalog seeding...');
 
   const passwordHash = await bcrypt.hash(DEMO_PASSWORD, 10);
@@ -1144,8 +1152,11 @@ export async function runDemoSeed({ client = db, s3 = s3Client } = {}) {
   );
 
   console.log(
-    `[seed:demo] Complete: ${seededProperties.length} properties, ${seededServices.length} services, ${DEMO_PACKAGES.length} packages, ${seededBookingsCount} historical bookings, ${seededReviewsCount} reviews.`,
+    `[seed:demo] Complete: ${seededProperties.length} properties, ${seededServices.length} services, ${DEMO_PACKAGES.length} packages, ${seededBookingsCount} historical bookings, ${seededReviewsCount} reviews (S3 uploads ok=${s3UploadStats.ok}, failed=${s3UploadStats.failed}).`,
   );
+  if (s3UploadStats.failed > 0 && s3UploadStats.firstError) {
+    console.warn(`[seed:demo] Warning: ${s3UploadStats.failed} S3 image uploads failed (first error: ${s3UploadStats.firstError})`);
+  }
 
   return {
     host: 'host@example.test',
