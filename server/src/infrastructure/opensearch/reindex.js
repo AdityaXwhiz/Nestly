@@ -4,23 +4,46 @@ import {
   getServicesIndexAlias,
   propertiesIndexSettings,
   servicesIndexSettings,
+  buildPropertySearchDoc,
+  buildServiceSearchDoc,
 } from './mappings.js';
 import { pool } from '../postgres.js';
 import { propertiesRepository } from '../../modules/properties/repository.js';
 import { propertyImagesRepository } from '../../modules/properties/imagesRepository.js';
 import { formatImage } from '../../modules/properties/imagesService.js';
+import { serviceImagesRepository } from '../../modules/services/imagesRepository.js';
+import { formatServiceImage } from '../../modules/services/imagesService.js';
+import { providersService } from '../../modules/providers/service.js';
 import { env } from '../../config/env.js';
-import { logger } from '../../middleware/requestLogger.js';
 
-/**
- * Reindexes properties:
- * 1. Records start timestamp (Change #3)
- * 2. Builds a new versioned concrete index
- * 3. Bulk copies all ACTIVE records from Postgres in batches
- * 4. Swaps the alias atomically
- * 5. Runs catch-up pass re-indexing rows with updated_at >= startTime (Change #3)
- * 6. Deletes the old index
- */
+const PROPERTY_REINDEX_COLS = `
+  id, host_id, title, description, location, city, state, property_type,
+  latitude, longitude, highlights, capacity, pricing_minor, currency, status,
+  supported_event_types, rating_sum, rating_count, version, created_at, updated_at
+`;
+
+const SERVICE_REINDEX_COLS = `
+  id, provider_id, title, description, category, kind, price_minor, currency,
+  duration_minutes, capacity, tags, included_items, status, rating_sum,
+  rating_count, version, created_at, updated_at
+`;
+
+async function swapAliasAndDeleteOld(client, alias, newIndex, prefixLabel) {
+  await client.indices.refresh({ index: newIndex });
+
+  const aliasInfo = await client.indices.getAlias({ name: alias }).catch(() => null);
+  const oldIndices = aliasInfo?.body ? Object.keys(aliasInfo.body) : [];
+
+  const actions = [
+    ...oldIndices.map((oldIdx) => ({ remove: { index: oldIdx, alias } })),
+    { add: { index: newIndex, alias } },
+  ];
+
+  console.log(`[${prefixLabel}] Swapping alias ${alias} to ${newIndex}...`);
+  await client.indices.updateAliases({ body: { actions } });
+  return oldIndices;
+}
+
 export async function reindexProperties({
   client = openSearchClient,
   indexPrefix = env.OPENSEARCH_INDEX_PREFIX,
@@ -32,21 +55,20 @@ export async function reindexProperties({
 
   console.log(`[reindex:properties] Starting reindex. New index: ${newIndex}, Alias: ${alias}`);
 
-  // 1. Create new concrete index
   await client.indices.create({
     index: newIndex,
     body: propertiesIndexSettings,
   });
 
-  // 2. Fetch and index ALL properties in batches (Change #1: Index every existing record with status)
   let offset = 0;
   let totalIndexed = 0;
 
   while (true) {
     const res = await pool.query(
-      `SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
+      `SELECT ${PROPERTY_REINDEX_COLS}
        FROM properties
-       ORDER BY created_at ASC
+       WHERE status NOT IN ('SUSPENDED', 'DELETED')
+       ORDER BY created_at ASC, id ASC
        LIMIT $1 OFFSET $2`,
       [batchSize, offset],
     );
@@ -63,30 +85,29 @@ export async function reindexProperties({
     for (const prop of res.rows) {
       const amenities = amenityMap.get(prop.id) || [];
       const images = imageMap.get(prop.id) || [];
-      const coverImageUrl = images[0] ? formatImage(images[0]).url : null;
+      const formattedImages = images.map(formatImage);
+      const cover = formattedImages.find((img) => img.is_cover) || formattedImages[0] || null;
+      const coverImageUrl = cover ? cover.url : null;
+      const coverImageSrcset = cover ? cover.srcset || null : null;
+      const imageUrls = formattedImages.map((img) => img.url);
+      const imageMeta = formattedImages.map((img) => ({
+        url: img.url,
+        srcset: img.srcset || null,
+        width: img.width || 960,
+        height: img.height || 640,
+        is_cover: Boolean(img.is_cover),
+      }));
 
-      operations.push({
-        index: {
-          _index: newIndex,
-          _id: prop.id,
-        },
-      });
-      operations.push({
-        id: prop.id,
-        host_id: prop.host_id,
-        title: prop.title,
-        description: prop.description,
-        location: prop.location,
-        capacity: Number(prop.capacity),
-        pricing_minor: Number(prop.pricing_minor),
-        currency: prop.currency,
-        status: prop.status,
-        amenities,
-        cover_image_url: coverImageUrl,
-        version: Number(prop.version || 1),
-        created_at: prop.created_at,
-        updated_at: prop.updated_at,
-      });
+      operations.push({ index: { _index: newIndex, _id: prop.id } });
+      operations.push(
+        buildPropertySearchDoc(prop, {
+          amenities,
+          coverImageUrl,
+          coverImageSrcset,
+          imageUrls,
+          imageMeta,
+        }),
+      );
     }
 
     if (operations.length > 0) {
@@ -97,31 +118,15 @@ export async function reindexProperties({
     offset += batchSize;
   }
 
-  // Refresh new index so documents are visible
-  await client.indices.refresh({ index: newIndex });
+  const oldIndices = await swapAliasAndDeleteOld(client, alias, newIndex, 'reindex:properties');
 
-  // 3. Atomically swap alias
-  const aliasInfo = await client.indices.getAlias({ name: alias }).catch(() => null);
-  const oldIndices = aliasInfo?.body ? Object.keys(aliasInfo.body) : [];
-
-  const actions = [
-    ...oldIndices.map((oldIdx) => ({ remove: { index: oldIdx, alias } })),
-    { add: { index: newIndex, alias } },
-  ];
-
-  console.log(`[reindex:properties] Swapping alias ${alias} to ${newIndex}...`);
-  await client.indices.updateAliases({ body: { actions } });
-
-  // 4. Catch-up pass: re-index any records with updated_at >= startTime (Change #3)
   const catchUpRes = await pool.query(
-    `SELECT id, host_id, title, description, location, capacity, pricing_minor, currency, status, version, created_at, updated_at
-     FROM properties
-     WHERE updated_at >= $1`,
+    `SELECT ${PROPERTY_REINDEX_COLS} FROM properties WHERE updated_at >= $1`,
     [startTime],
   );
 
   if (catchUpRes.rows.length > 0) {
-    console.log(`[reindex:properties] Catch-up pass indexing ${catchUpRes.rows.length} records updated during reindex...`);
+    console.log(`[reindex:properties] Catch-up pass indexing ${catchUpRes.rows.length} records...`);
     const propertyIds = catchUpRes.rows.map((r) => r.id);
     const [amenityMap, imageMap] = await Promise.all([
       propertiesRepository.getAmenitiesByPropertyIds(propertyIds),
@@ -129,26 +134,18 @@ export async function reindexProperties({
     ]);
 
     for (const prop of catchUpRes.rows) {
+      if (prop.status === 'SUSPENDED' || prop.status === 'DELETED') {
+        await client.delete({ index: alias, id: prop.id }).catch(() => {});
+        continue;
+      }
+
       const amenities = amenityMap.get(prop.id) || [];
       const images = imageMap.get(prop.id) || [];
-      const coverImageUrl = images[0] ? formatImage(images[0]).url : null;
-
-      const doc = {
-        id: prop.id,
-        host_id: prop.host_id,
-        title: prop.title,
-        description: prop.description,
-        location: prop.location,
-        capacity: Number(prop.capacity),
-        pricing_minor: Number(prop.pricing_minor),
-        currency: prop.currency,
-        status: prop.status,
-        amenities,
-        cover_image_url: coverImageUrl,
-        version: Number(prop.version || 1),
-        created_at: prop.created_at,
-        updated_at: prop.updated_at,
-      };
+      const formattedImages = images.map(formatImage);
+      const cover = formattedImages.find((img) => img.is_cover) || formattedImages[0] || null;
+      const coverImageUrl = cover ? cover.url : null;
+      const imageUrls = formattedImages.map((img) => img.url);
+      const doc = buildPropertySearchDoc(prop, { amenities, coverImageUrl, imageUrls });
 
       await client.index({
         index: alias,
@@ -161,7 +158,6 @@ export async function reindexProperties({
     await client.indices.refresh({ index: alias });
   }
 
-  // 5. Delete old indexes
   for (const oldIdx of oldIndices) {
     if (oldIdx !== newIndex) {
       console.log(`[reindex:properties] Deleting old index ${oldIdx}...`);
@@ -173,15 +169,6 @@ export async function reindexProperties({
   return { newIndex, totalIndexed };
 }
 
-/**
- * Reindexes services:
- * 1. Records start timestamp (Change #3)
- * 2. Builds a new versioned concrete index
- * 3. Bulk copies all ACTIVE records from Postgres in batches
- * 4. Swaps the alias atomically
- * 5. Runs catch-up pass re-indexing rows with updated_at >= startTime (Change #3)
- * 6. Deletes the old index
- */
 export async function reindexServices({
   client = openSearchClient,
   indexPrefix = env.OPENSEARCH_INDEX_PREFIX,
@@ -193,51 +180,63 @@ export async function reindexServices({
 
   console.log(`[reindex:services] Starting reindex. New index: ${newIndex}, Alias: ${alias}`);
 
-  // 1. Create new concrete index
   await client.indices.create({
     index: newIndex,
     body: servicesIndexSettings,
   });
 
-  // 2. Fetch and index ALL services in batches (Change #1: Index every existing record with status)
   let offset = 0;
   let totalIndexed = 0;
 
   while (true) {
     const res = await pool.query(
-      `SELECT id, provider_id, title, description, category, kind, price_minor, currency, duration_minutes, capacity, status, version, created_at, updated_at
+      `SELECT ${SERVICE_REINDEX_COLS}
        FROM services
-       ORDER BY created_at ASC
+       WHERE status NOT IN ('SUSPENDED', 'DELETED')
+       ORDER BY created_at ASC, id ASC
        LIMIT $1 OFFSET $2`,
       [batchSize, offset],
     );
 
     if (res.rows.length === 0) break;
 
+    const serviceIds = res.rows.map((r) => r.id);
+    const providerIds = res.rows.map((r) => r.provider_id);
+    const [imageMap, providerMap] = await Promise.all([
+      serviceImagesRepository.getReadyImagesByServiceIds(serviceIds),
+      providersService.getProvidersByIds(providerIds),
+    ]);
+
     const operations = [];
     for (const svc of res.rows) {
-      operations.push({
-        index: {
-          _index: newIndex,
-          _id: svc.id,
-        },
-      });
-      operations.push({
-        id: svc.id,
-        provider_id: svc.provider_id,
-        title: svc.title,
-        description: svc.description,
-        category: svc.category,
-        kind: svc.kind,
-        price_minor: Number(svc.price_minor),
-        currency: svc.currency,
-        duration_minutes: svc.duration_minutes ? Number(svc.duration_minutes) : null,
-        capacity: svc.capacity ? Number(svc.capacity) : null,
-        status: svc.status,
-        version: Number(svc.version || 1),
-        created_at: svc.created_at,
-        updated_at: svc.updated_at,
-      });
+      const images = imageMap.get(svc.id) || [];
+      const formattedImages = images.map(formatServiceImage);
+      const cover = formattedImages.find((img) => img.is_cover) || formattedImages[0] || null;
+      const coverImageUrl = cover ? cover.url : null;
+      const coverImageSrcset = cover ? cover.srcset || null : null;
+      const imageUrls = formattedImages.map((img) => img.url);
+      const imageMeta = formattedImages.map((img) => ({
+        url: img.url,
+        srcset: img.srcset || null,
+        width: img.width || 960,
+        height: img.height || 640,
+        is_cover: Boolean(img.is_cover),
+      }));
+      const provider = providerMap.get(svc.provider_id);
+      const providerBusinessName = provider?.business_name || null;
+      const providerAvatarUrl = provider?.avatar_url || null;
+
+      operations.push({ index: { _index: newIndex, _id: svc.id } });
+      operations.push(
+        buildServiceSearchDoc(svc, {
+          coverImageUrl,
+          coverImageSrcset,
+          imageUrls,
+          imageMeta,
+          providerBusinessName,
+          providerAvatarUrl,
+        }),
+      );
     }
 
     if (operations.length > 0) {
@@ -248,47 +247,35 @@ export async function reindexServices({
     offset += batchSize;
   }
 
-  await client.indices.refresh({ index: newIndex });
+  const oldIndices = await swapAliasAndDeleteOld(client, alias, newIndex, 'reindex:services');
 
-  // 3. Atomically swap alias
-  const aliasInfo = await client.indices.getAlias({ name: alias }).catch(() => null);
-  const oldIndices = aliasInfo?.body ? Object.keys(aliasInfo.body) : [];
-
-  const actions = [
-    ...oldIndices.map((oldIdx) => ({ remove: { index: oldIdx, alias } })),
-    { add: { index: newIndex, alias } },
-  ];
-
-  console.log(`[reindex:services] Swapping alias ${alias} to ${newIndex}...`);
-  await client.indices.updateAliases({ body: { actions } });
-
-  // 4. Catch-up pass (Change #3)
   const catchUpRes = await pool.query(
-    `SELECT id, provider_id, title, description, category, kind, price_minor, currency, duration_minutes, capacity, status, version, created_at, updated_at
-     FROM services
-     WHERE updated_at >= $1`,
+    `SELECT ${SERVICE_REINDEX_COLS} FROM services WHERE updated_at >= $1`,
     [startTime],
   );
 
   if (catchUpRes.rows.length > 0) {
-    console.log(`[reindex:services] Catch-up pass indexing ${catchUpRes.rows.length} records updated during reindex...`);
+    console.log(`[reindex:services] Catch-up pass indexing ${catchUpRes.rows.length} records...`);
+    const serviceIds = catchUpRes.rows.map((r) => r.id);
+    const providerIds = catchUpRes.rows.map((r) => r.provider_id);
+    const [imageMap, providerMap] = await Promise.all([
+      serviceImagesRepository.getReadyImagesByServiceIds(serviceIds),
+      providersService.getProvidersByIds(providerIds),
+    ]);
+
     for (const svc of catchUpRes.rows) {
-      const doc = {
-        id: svc.id,
-        provider_id: svc.provider_id,
-        title: svc.title,
-        description: svc.description,
-        category: svc.category,
-        kind: svc.kind,
-        price_minor: Number(svc.price_minor),
-        currency: svc.currency,
-        duration_minutes: svc.duration_minutes ? Number(svc.duration_minutes) : null,
-        capacity: svc.capacity ? Number(svc.capacity) : null,
-        status: svc.status,
-        version: Number(svc.version || 1),
-        created_at: svc.created_at,
-        updated_at: svc.updated_at,
-      };
+      if (svc.status === 'SUSPENDED' || svc.status === 'DELETED') {
+        await client.delete({ index: alias, id: svc.id }).catch(() => {});
+        continue;
+      }
+
+      const images = imageMap.get(svc.id) || [];
+      const formattedImages = images.map(formatServiceImage);
+      const cover = formattedImages.find((img) => img.is_cover) || formattedImages[0] || null;
+      const coverImageUrl = cover ? cover.url : null;
+      const imageUrls = formattedImages.map((img) => img.url);
+      const providerBusinessName = providerMap.get(svc.provider_id)?.business_name || null;
+      const doc = buildServiceSearchDoc(svc, { coverImageUrl, imageUrls, providerBusinessName });
 
       await client.index({
         index: alias,
@@ -301,7 +288,6 @@ export async function reindexServices({
     await client.indices.refresh({ index: alias });
   }
 
-  // 5. Delete old indexes
   for (const oldIdx of oldIndices) {
     if (oldIdx !== newIndex) {
       console.log(`[reindex:services] Deleting old index ${oldIdx}...`);
@@ -313,7 +299,6 @@ export async function reindexServices({
   return { newIndex, totalIndexed };
 }
 
-// CLI runner
 if (process.argv[1]?.endsWith('reindex.js')) {
   const target = process.argv[2] || 'all';
   (async () => {

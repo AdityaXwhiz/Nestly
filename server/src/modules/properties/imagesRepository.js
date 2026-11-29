@@ -1,9 +1,6 @@
 import { db } from '../../infrastructure/postgres.js';
 
 export const propertyImagesRepository = {
-  /**
-   * Locks the property row for update.
-   */
   async lockPropertyForUpdate(propertyId, client = db) {
     const query = `
       SELECT id, host_id, status
@@ -15,10 +12,20 @@ export const propertyImagesRepository = {
     return result.rows[0] || null;
   },
 
-  /**
-   * Counts active images (READY + unexpired PENDING within 5 minutes) for a property.
-   * Used for the 10-image limit check (Change #3).
-   */
+  async lockEntityForUpdate(propertyId, client = db) {
+    return this.lockPropertyForUpdate(propertyId, client);
+  },
+
+  async findEntityById(propertyId, client = db) {
+    const query = `
+      SELECT id, host_id, status
+      FROM properties
+      WHERE id = $1
+    `;
+    const result = await client.query(query, [propertyId]);
+    return result.rows[0] || null;
+  },
+
   async countActiveImages(propertyId, client = db) {
     const query = `
       SELECT count(*)::int AS count
@@ -33,9 +40,6 @@ export const propertyImagesRepository = {
     return result.rows[0]?.count || 0;
   },
 
-  /**
-   * Gets the next sort_order for a property.
-   */
   async getNextSortOrder(propertyId, client = db) {
     const query = `
       SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_sort
@@ -46,22 +50,20 @@ export const propertyImagesRepository = {
     return result.rows[0]?.next_sort || 0;
   },
 
-  /**
-   * Inserts a pending property image record.
-   */
   async createPendingImage(
-    { propertyId, key, contentType, sizeBytes, sortOrder },
+    { propertyId, entityId, key, contentType, sizeBytes, sortOrder },
     client = db,
   ) {
+    const targetPropertyId = entityId || propertyId;
     const query = `
       INSERT INTO property_images (
         property_id, key, status, content_type, size_bytes, sort_order
       )
       VALUES ($1, $2, 'PENDING', $3, $4, $5)
-      RETURNING id, property_id, key, url, status, content_type, size_bytes, sort_order, created_at, updated_at
+      RETURNING id, property_id, key, url, status, content_type, size_bytes, sort_order, is_cover, created_at, updated_at
     `;
     const result = await client.query(query, [
-      propertyId,
+      targetPropertyId,
       key,
       contentType,
       sizeBytes,
@@ -70,9 +72,6 @@ export const propertyImagesRepository = {
     return result.rows[0];
   },
 
-  /**
-   * Finds an image by ID and optional propertyId.
-   */
   async findById(imageId, propertyId = null, client = db) {
     const conditions = ['id = $1'];
     const values = [imageId];
@@ -83,7 +82,7 @@ export const propertyImagesRepository = {
     }
 
     const query = `
-      SELECT id, property_id, key, url, status, content_type, size_bytes, sort_order, created_at, updated_at
+      SELECT id, property_id, key, url, status, content_type, size_bytes, sort_order, is_cover, created_at, updated_at
       FROM property_images
       WHERE ${conditions.join(' AND ')}
     `;
@@ -91,63 +90,101 @@ export const propertyImagesRepository = {
     return result.rows[0] || null;
   },
 
-  /**
-   * Guarded update: transitions PENDING -> READY (Change #5).
-   */
-  async markReady(imageId, { publicKey, publicUrl }, client = db) {
+  async markReady(imageId, { publicKey, publicUrl, width = null, height = null, variants = {} }, client = db) {
     const query = `
       UPDATE property_images
       SET status = 'READY',
           key = $1,
           url = $2,
+          width = $3,
+          height = $4,
+          variants = $5::jsonb,
           updated_at = now()
-      WHERE id = $3 AND status = 'PENDING'
-      RETURNING id, property_id, key, url, status, content_type, size_bytes, sort_order, created_at, updated_at
+      WHERE id = $6 AND status = 'PENDING'
+      RETURNING id, property_id, key, url, width, height, variants, status, content_type, size_bytes, sort_order, is_cover, created_at, updated_at
     `;
-    const result = await client.query(query, [publicKey, publicUrl, imageId]);
+    const result = await client.query(query, [
+      publicKey,
+      publicUrl,
+      width,
+      height,
+      JSON.stringify(variants || {}),
+      imageId,
+    ]);
     return result.rows[0] || null;
   },
 
-  /**
-   * Deletes an image record by ID.
-   */
+  async hasCoverImage(propertyId, client = db) {
+    const res = await client.query(
+      `SELECT 1 FROM property_images WHERE property_id = $1 AND status = 'READY' AND is_cover = true LIMIT 1`,
+      [propertyId],
+    );
+    return res.rows.length > 0;
+  },
+
+  async setCoverImage(propertyId, imageId, client = db) {
+    await client.query(
+      `UPDATE property_images SET is_cover = false, updated_at = now() WHERE property_id = $1 AND is_cover = true AND id <> $2`,
+      [propertyId, imageId],
+    );
+    const res = await client.query(
+      `UPDATE property_images
+       SET is_cover = true, updated_at = now()
+       WHERE id = $1 AND property_id = $2 AND status = 'READY'
+       RETURNING id, property_id, key, url, status, content_type, size_bytes, sort_order, is_cover, created_at, updated_at`,
+      [imageId, propertyId],
+    );
+    return res.rows[0] || null;
+  },
+
+  async updateSortOrders(propertyId, orderedImageIds, client = db) {
+    const query = `
+      UPDATE property_images AS pi
+      SET sort_order = ord.idx - 1,
+          updated_at = now()
+      FROM unnest($2::uuid[]) WITH ORDINALITY AS ord(image_id, idx)
+      WHERE pi.property_id = $1
+        AND pi.id = ord.image_id
+        AND pi.status = 'READY'
+    `;
+    await client.query(query, [propertyId, orderedImageIds]);
+  },
+
   async deleteById(imageId, client = db) {
     const query = `
       DELETE FROM property_images
       WHERE id = $1
-      RETURNING id, property_id, key, url, status, content_type, size_bytes, sort_order, created_at, updated_at
+      RETURNING id, property_id, key, url, status, content_type, size_bytes, sort_order, is_cover, created_at, updated_at
     `;
     const result = await client.query(query, [imageId]);
     return result.rows[0] || null;
   },
 
-  /**
-   * Lists all READY images for a property ordered by sort_order.
-   */
   async listReadyByPropertyId(propertyId, client = db) {
     const query = `
-      SELECT id, property_id, key, url, status, content_type, size_bytes, sort_order, created_at, updated_at
+      SELECT id, property_id, key, url, width, height, variants, status, content_type, size_bytes, sort_order, is_cover, created_at, updated_at
       FROM property_images
       WHERE property_id = $1 AND status = 'READY'
-      ORDER BY sort_order ASC, created_at ASC
+      ORDER BY is_cover DESC, sort_order ASC, created_at ASC
     `;
     const result = await client.query(query, [propertyId]);
     return result.rows;
   },
 
-  /**
-   * Batched lookup of READY images for multiple property IDs.
-   */
+  async listReadyByEntityId(propertyId, client = db) {
+    return this.listReadyByPropertyId(propertyId, client);
+  },
+
   async getReadyImagesByPropertyIds(propertyIds, client = db) {
     if (!propertyIds || propertyIds.length === 0) {
       return new Map();
     }
 
     const query = `
-      SELECT id, property_id, key, url, status, content_type, size_bytes, sort_order, created_at, updated_at
+      SELECT id, property_id, key, url, width, height, variants, status, content_type, size_bytes, sort_order, is_cover, created_at, updated_at
       FROM property_images
       WHERE property_id = ANY($1::uuid[]) AND status = 'READY'
-      ORDER BY property_id, sort_order ASC, created_at ASC
+      ORDER BY property_id, is_cover DESC, sort_order ASC, created_at ASC
     `;
     const result = await client.query(query, [propertyIds]);
 
@@ -161,9 +198,6 @@ export const propertyImagesRepository = {
     return map;
   },
 
-  /**
-   * Finds orphaned PENDING images older than given hours.
-   */
   async findOrphanedPending(olderThanHours = 24, limit = 100, client = db) {
     const query = `
       SELECT id, property_id, key, status, created_at

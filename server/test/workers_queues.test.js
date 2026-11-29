@@ -82,6 +82,7 @@ async function registerAndLogin(role, prefix) {
     email,
     password,
     role,
+    full_name: 'Test User',
   });
   assert.equal(regRes.status, 201);
   createdUserIds.push(regRes.body.user.id);

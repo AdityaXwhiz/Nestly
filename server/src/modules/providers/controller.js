@@ -28,4 +28,31 @@ export const providersController = {
       next(err);
     }
   },
+
+  async updateMyProvider(req, res, next) {
+    try {
+      const provider = await providersService.updateMyProvider(req.body, req.user);
+      res.status(200).json({ provider });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async listOrders(req, res, next) {
+    try {
+      const result = await providersService.listProviderOrders(req.query, req.user);
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async getStats(req, res, next) {
+    try {
+      const result = await providersService.getProviderStats(req.user);
+      res.status(200).json(result);
+    } catch (err) {
+      next(err);
+    }
+  },
 };

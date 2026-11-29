@@ -5,10 +5,10 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import jsxA11y from 'eslint-plugin-jsx-a11y';
 
 export default [
-  { ignores: ['dist', 'node_modules'] },
+  { ignores: ['dist', 'node_modules', 'playwright-report', 'test-results'] },
   js.configs.recommended,
   {
-    files: ['**/*.{js,jsx}'],
+    files: ['**/*.{js,jsx,mjs}'],
     languageOptions: {
       ecmaVersion: 'latest',
       sourceType: 'module',
@@ -16,6 +16,7 @@ export default [
         ...globals.browser,
         ...globals.node,
         ...globals.jest,
+        __NESTLY_DEV_DEMO__: 'readonly',
       },
       parserOptions: {
         ecmaFeatures: { jsx: true },

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { redis, isRedisAvailable } from '../redis.js';
 import { acquire, release } from './lock.js';
+import { cacheOperationsTotal } from '../metrics/index.js';
 
 /**
  * Cache consistency and staleness semantics:
@@ -15,8 +16,17 @@ import { acquire, release } from './lock.js';
  *   always validate against PostgreSQL.
  */
 
+function resolveCacheResource(key) {
+  if (key.startsWith('cache:search:')) return 'search';
+  if (key.startsWith('cache:property:')) return 'property';
+  if (key.startsWith('cache:service:')) return 'service';
+  return 'other';
+}
+
 function logCacheEvent(outcome, key) {
-  // Silent in production/test unless LOG_LEVEL=debug; avoids polluting stdout
+  if (outcome === 'hit' || outcome === 'miss' || outcome === 'bypass') {
+    cacheOperationsTotal.inc({ resource: resolveCacheResource(key), outcome });
+  }
 }
 
 /**
@@ -59,6 +69,25 @@ export async function del(key) {
   if (!isRedisAvailable()) return;
   try {
     await redis.del(key);
+  } catch {
+    // Fail-open
+  }
+}
+
+/**
+ * Delete all keys matching a given prefix via cursor-based SCAN (e.g. moderation cache bust).
+ */
+export async function delByPrefix(prefix) {
+  if (!isRedisAvailable()) return;
+  try {
+    let cursor = '0';
+    do {
+      const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', `${prefix}*`, 'COUNT', 100);
+      cursor = nextCursor;
+      if (keys.length > 0) {
+        await redis.del(...keys);
+      }
+    } while (cursor !== '0');
   } catch {
     // Fail-open
   }

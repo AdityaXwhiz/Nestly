@@ -8,8 +8,8 @@ const MAX_WINDOW_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 
 export const propertyAvailabilityQuerySchema = z
   .object({
-    from: z.string().datetime({ message: 'From must be a valid ISO-8601 timestamp' }),
-    to: z.string().datetime({ message: 'To must be a valid ISO-8601 timestamp' }),
+    from: z.string().datetime({ offset: true, message: 'From must be a valid ISO-8601 timestamp' }),
+    to: z.string().datetime({ offset: true, message: 'To must be a valid ISO-8601 timestamp' }),
   })
   .superRefine((data, ctx) => {
     const fromDate = new Date(data.from);

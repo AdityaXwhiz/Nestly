@@ -39,7 +39,7 @@ describe('Marketplace CRUD Test Suite (Properties, Providers, Services)', () => 
     } else {
       const reg = await request(app)
         .post('/api/v1/auth/register')
-        .send({ email, password, role });
+        .send({ email, password, role, full_name: 'Test User' });
       userId = reg.body.user.id;
     }
     createdUserIds.push(userId);

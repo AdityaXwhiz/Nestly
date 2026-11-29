@@ -26,31 +26,56 @@ describe('BrowseProperties Component', () => {
       title: 'Serene Villa in Bangalore',
       description: 'Spacious private villa for weekend retreats',
       location: 'Bangalore',
+      city: 'Bangalore',
+      property_type: 'villa',
       capacity: 12,
       pricing_minor: 2500000,
       currency: 'INR',
       amenities: ['wifi', 'parking', 'pool'],
       cover_image_url: 'https://cdn.example.com/properties/prop-1/cover.webp',
+      cover_image_srcset:
+        'https://cdn.example.com/properties/prop-1/cover_w480.webp 480w, https://cdn.example.com/properties/prop-1/cover_w960.webp 960w',
+      rating_avg: 4.9,
+      rating_count: 8,
     },
     {
       id: 'prop-2',
       title: 'Cozy Heritage Home',
       description: 'Charming vintage house for small family gatherings',
       location: 'Mysore',
+      city: 'Mysore',
+      property_type: 'heritage',
       capacity: 6,
       pricing_minor: 850000,
       currency: 'INR',
       amenities: ['wifi', 'kitchen'],
-      cover_image_url: null, // No image -> tests fallback placeholder
+      cover_image_url: null,
+      rating_avg: 4.6,
+      rating_count: 3,
     },
   ];
 
-  it('renders property catalog with indicative disclaimer and property cards', async () => {
+  it('renders venue results with per-day pricing, WebP srcset, Guest favourite rule and fallback image', async () => {
     vi.spyOn(propertiesApi, 'searchProperties').mockResolvedValueOnce({
       indicative: true,
       degraded: false,
-      properties: mockProperties,
-      pagination: { page: 1, limit: 12, total: 2, has_more: false },
+      properties: [
+        ...mockProperties,
+        {
+          id: 'prop-3',
+          title: 'Sunset Courtyard Garden',
+          city: 'Jaipur',
+          property_type: 'garden',
+          capacity: 80,
+          pricing_minor: 1400000,
+          currency: 'INR',
+          rating_avg: 4.5,
+          rating_count: 2,
+          cover_image_url: 'https://cdn.example.com/properties/prop-3/cover.webp',
+          cover_image_srcset: 'https://cdn.example.com/properties/prop-3/cover_w480.webp 480w',
+        },
+      ],
+      pagination: { page: 1, limit: 16, total: 3, has_more: false },
     });
 
     render(
@@ -61,33 +86,39 @@ describe('BrowseProperties Component', () => {
       </QueryClientProvider>,
     );
 
-    // Indicative notice present
-    expect(
-      screen.getByText(/Search results are indicative and updated periodically/i),
-    ).toBeInTheDocument();
-
-    // Wait for properties to load
     await waitFor(() => {
       expect(screen.getByText('Serene Villa in Bangalore')).toBeInTheDocument();
     });
 
+    expect(screen.getByText('3 venues across India')).toBeInTheDocument();
     expect(screen.getByText('Cozy Heritage Home')).toBeInTheDocument();
 
-    // Check money formatting
+    // Per-day money formatting (no "per night" copy)
     expect(screen.getAllByText(/₹\s?25,000/).length).toBeGreaterThan(0);
     expect(screen.getByText(/₹\s?8,500/)).toBeInTheDocument();
+    expect(screen.queryByText(/per night/i)).not.toBeInTheDocument();
 
-    // Check capacity and amenities
-    expect(screen.getByText('12 guests')).toBeInTheDocument();
-    expect(screen.getByText('6 guests')).toBeInTheDocument();
+    // Capacity
+    expect(screen.getByText('Up to 12 guests')).toBeInTheDocument();
+    expect(screen.getByText('Up to 6 guests')).toBeInTheDocument();
 
-    // Change #10: Image with lazy loading and alt text
-    const image = screen.getByAltText('Serene Villa in Bangalore');
-    expect(image).toHaveAttribute('loading', 'lazy');
-    expect(image).toHaveAttribute('src', 'https://cdn.example.com/properties/prop-1/cover.webp');
+    // Guest favourite appears only on prop-1 (4.9, 8 reviews), NOT on prop-2 (4.6, 3 reviews)
+    expect(screen.getAllByText('Guest favourite')).toHaveLength(1);
 
-    // Change #10: Placeholder when no image available
-    expect(screen.getByText('[No image available]')).toBeInTheDocument();
+    // Responsive WebP srcset + eager LCP priority on card 0 + lazy loading below the fold
+    const firstImage = screen.getByAltText('Serene Villa in Bangalore');
+    expect(firstImage).toHaveAttribute('loading', 'eager');
+    expect(firstImage).toHaveAttribute('fetchpriority', 'high');
+    expect(firstImage).toHaveAttribute('decoding', 'async');
+    expect(firstImage).toHaveAttribute('srcset', expect.stringContaining('480w'));
+    expect(firstImage).toHaveAttribute('src', 'https://cdn.example.com/properties/prop-1/cover.webp');
+
+    const thirdImage = screen.getByAltText('Sunset Courtyard Garden');
+    expect(thirdImage).toHaveAttribute('loading', 'lazy');
+    expect(thirdImage).toHaveAttribute('decoding', 'async');
+
+    // Accessible fallback for missing image
+    expect(screen.getByLabelText('Cozy Heritage Home')).toBeInTheDocument();
   });
 
   it('displays degraded notice when search is in degraded fallback mode', async () => {
@@ -95,7 +126,7 @@ describe('BrowseProperties Component', () => {
       indicative: true,
       degraded: true,
       properties: mockProperties,
-      pagination: { page: 1, limit: 12, total: 2, has_more: false },
+      pagination: { page: 1, limit: 16, total: 2, has_more: false },
     });
 
     render(
@@ -111,12 +142,12 @@ describe('BrowseProperties Component', () => {
     });
   });
 
-  it('displays text-only empty state when no properties match (Change #10)', async () => {
+  it('displays helpful empty state when no venues match', async () => {
     vi.spyOn(propertiesApi, 'searchProperties').mockResolvedValueOnce({
       indicative: true,
       degraded: false,
       properties: [],
-      pagination: { page: 1, limit: 12, total: 0, has_more: false },
+      pagination: { page: 1, limit: 16, total: 0, has_more: false },
     });
 
     render(
@@ -128,20 +159,16 @@ describe('BrowseProperties Component', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText('No properties found')).toBeInTheDocument();
+      expect(screen.getByText('No venues match those filters')).toBeInTheDocument();
     });
-
-    expect(
-      screen.getByText(/No properties match your current filters/i),
-    ).toBeInTheDocument();
   });
 
-  it('passes jest-axe accessibility checks (Change #11)', async () => {
+  it('passes jest-axe accessibility checks', async () => {
     vi.spyOn(propertiesApi, 'searchProperties').mockResolvedValueOnce({
       indicative: true,
       degraded: false,
       properties: mockProperties,
-      pagination: { page: 1, limit: 12, total: 2, has_more: false },
+      pagination: { page: 1, limit: 16, total: 2, has_more: false },
     });
 
     const { container } = render(

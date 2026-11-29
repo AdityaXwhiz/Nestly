@@ -1,0 +1,40 @@
+.static-page {
+  max-width: 820px;
+  margin: 2.5rem auto 4.5rem;
+  padding: 2.25rem;
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-xl);
+}
+
+.static-page h1 {
+  margin: 0 0 0.75rem;
+  font-size: var(--font-size-2xl);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.static-page h2 {
+  margin: 1.75rem 0 0.5rem;
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.static-page p,
+.static-page li {
+  font-size: var(--font-size-base);
+  color: var(--color-ink-muted);
+  line-height: 1.65;
+}
+
+.static-page ul {
+  padding-left: 1.25rem;
+}
+
+.static-page-cta {
+  margin-top: 2rem;
+  display: flex;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}

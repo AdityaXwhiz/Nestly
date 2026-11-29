@@ -1,62 +1,106 @@
 export class ApiError extends Error {
-  constructor(status, code, message, { requestId = null, details = {} } = {}) {
+  constructor(status, code, message, { requestId = null, details = {}, retryAfterSeconds = null } = {}) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.requestId = requestId;
     this.details = details;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
-let inMemoryToken = typeof window !== 'undefined' ? sessionStorage.getItem('nestly_token') : null;
+// Access tokens live strictly in memory (never sessionStorage or localStorage).
+// Persistent sessions use the httpOnly SameSite=Lax "nestly_rt" cookie via /auth/refresh.
+let inMemoryToken = null;
 let sessionExpiredHandler = null;
+let inflightRefreshPromise = null;
 
 export function getStoredToken() {
   return inMemoryToken;
 }
 
 export function setStoredToken(token) {
-  inMemoryToken = token;
-  if (typeof window !== 'undefined') {
-    if (token) {
-      sessionStorage.setItem('nestly_token', token);
-    } else {
-      sessionStorage.removeItem('nestly_token');
-    }
-  }
+  inMemoryToken = token || null;
 }
 
 export function clearStoredToken() {
   inMemoryToken = null;
-  if (typeof window !== 'undefined') {
-    sessionStorage.removeItem('nestly_token');
-  }
 }
 
 /**
- * Register a listener invoked when an authenticated request receives a 401 (Change #1).
+ * Register a listener invoked when an authenticated request receives a 401
+ * and single-flight refresh fails.
  */
 export function setOnSessionExpired(handler) {
   sessionExpiredHandler = handler;
 }
 
-const DEFAULT_BASE_URL = 'http://localhost:3000/api/v1';
+const DEFAULT_BASE_URL = '/api/v1';
 
 export function getApiBaseUrl() {
+  const runtimeUrl = typeof window !== 'undefined' && window.__NESTLY_CONFIG__?.API_BASE_URL;
   const envUrl = typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL;
-  return (envUrl || DEFAULT_BASE_URL).replace(/\/+$/, '');
+  return (runtimeUrl || envUrl || DEFAULT_BASE_URL).replace(/\/+$/, '');
+}
+
+/**
+ * Single-flight refresh call using the httpOnly nestly_rt cookie.
+ * Multiple simultaneous 401s or boot checks share ONE in-flight request.
+ */
+export async function refreshAccessToken() {
+  if (inflightRefreshPromise) {
+    return inflightRefreshPromise;
+  }
+
+  inflightRefreshPromise = (async () => {
+    const baseUrl = getApiBaseUrl();
+    const url = `${baseUrl}/auth/refresh`;
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: '{}',
+      });
+
+      if (!response.ok) {
+        inMemoryToken = null;
+        return null;
+      }
+
+      const data = await response.json();
+      if (data?.accessToken) {
+        inMemoryToken = data.accessToken;
+        return data.accessToken;
+      }
+      inMemoryToken = null;
+      return null;
+    } catch {
+      return null;
+    } finally {
+      inflightRefreshPromise = null;
+    }
+  })();
+
+  return inflightRefreshPromise;
 }
 
 /**
  * Centralized fetch wrapper for Nestly API.
- * - Handles JSON serialization/parsing
- * - Injects Bearer token when present
- * - Enforces request timeout with AbortController
- * - Maps backend error contracts { error: { code, message, requestId, details } } to ApiError
- * - Enforces Change #1: 401 redirects to session expired ONLY if the request carried a token
+ * - Keeps access tokens in memory only; sends same-origin cookies for /auth/*
+ * - Adds X-Requested-With header for CSRF protection
+ * - Single-flight refresh + single retry on 401 for authenticated requests
+ * - 401 without token (e.g. login) never fires sessionExpiredHandler
+ * - Parses Retry-After on 429 responses
  */
-export async function apiFetch(path, { timeoutMs = 10000, token: explicitToken, ...options } = {}) {
+export async function apiFetch(
+  path,
+  { timeoutMs = 10000, token: explicitToken, skipAuthRefresh = false, _hasRetried = false, ...options } = {},
+) {
   const baseUrl = getApiBaseUrl();
   const url = path.startsWith('http') ? path : `${baseUrl}${path.startsWith('/') ? '' : '/'}${path}`;
 
@@ -66,6 +110,9 @@ export async function apiFetch(path, { timeoutMs = 10000, token: explicitToken, 
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
+  }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
   }
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
@@ -77,6 +124,7 @@ export async function apiFetch(path, { timeoutMs = 10000, token: explicitToken, 
   let response;
   try {
     response = await fetch(url, {
+      credentials: 'same-origin',
       ...options,
       headers,
       signal: controller.signal,
@@ -90,7 +138,6 @@ export async function apiFetch(path, { timeoutMs = 10000, token: explicitToken, 
     clearTimeout(timeoutId);
   }
 
-  // Parse response
   if (!response.ok) {
     let errorData = null;
     try {
@@ -102,21 +149,40 @@ export async function apiFetch(path, { timeoutMs = 10000, token: explicitToken, 
     const errorPayload = errorData?.error || {};
     const code = errorPayload.code || 'HTTP_ERROR';
     const message = errorPayload.message || response.statusText || 'An unexpected error occurred';
-    const requestId = errorPayload.requestId || response.headers.get('x-request-id') || null;
+    const requestId = errorPayload.requestId || response.headers?.get?.('x-request-id') || null;
     const details = errorPayload.details || {};
+    const rawRetryAfter = response.headers?.get?.('retry-after');
+    const retryAfterSeconds = rawRetryAfter ? parseInt(rawRetryAfter, 10) || null : null;
 
-    // Change #1: Session expired redirect applies ONLY to requests that carried a token
-    if (response.status === 401 && hadToken) {
+    // Authenticated 401 -> attempt single-flight refresh once, then retry original request
+    if (response.status === 401 && hadToken && !skipAuthRefresh) {
+      if (!_hasRetried) {
+        const refreshedToken = await refreshAccessToken();
+        if (refreshedToken) {
+          return apiFetch(path, {
+            ...options,
+            timeoutMs,
+            token: refreshedToken,
+            skipAuthRefresh: true,
+            _hasRetried: true,
+          });
+        }
+      }
+
       clearStoredToken();
       if (typeof sessionExpiredHandler === 'function') {
         sessionExpiredHandler({
-          message: 'Your session has expired. Please sign in again.',
+          message: 'Your session expired, please log in again.',
           code,
         });
       }
     }
 
-    throw new ApiError(response.status, code, message, { requestId, details });
+    throw new ApiError(response.status, code, message, {
+      requestId,
+      details,
+      retryAfterSeconds,
+    });
   }
 
   if (response.status === 204) {

@@ -14,10 +14,10 @@ export async function setupQueues({ maxReceiveCount = 5, visibilityTimeout = 30 
   const results = {};
 
   for (const [key, def] of Object.entries(QUEUE_DEFINITIONS)) {
-    // 1. Create DLQ idempotently
+    // 1. Create DLQ idempotently (use physical queue name from URL so isolated test-* queues work)
     const dlqCreate = await sqsClient.send(
       new CreateQueueCommand({
-        QueueName: def.dlqName,
+        QueueName: def.physicalDlqName || def.dlqName,
       }),
     );
     const dlqUrl = dlqCreate.QueueUrl || def.dlqUrl;
@@ -34,7 +34,7 @@ export async function setupQueues({ maxReceiveCount = 5, visibilityTimeout = 30 
     // 3. Create primary queue idempotently
     const mainCreate = await sqsClient.send(
       new CreateQueueCommand({
-        QueueName: def.name,
+        QueueName: def.physicalName || def.name,
       }),
     );
     const mainUrl = mainCreate.QueueUrl || def.url;

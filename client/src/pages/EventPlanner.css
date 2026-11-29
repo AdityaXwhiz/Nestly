@@ -1,0 +1,149 @@
+.planner-page {
+  padding-top: 2rem;
+  padding-bottom: 5rem;
+}
+
+.planner-hero {
+  background: linear-gradient(135deg, var(--color-surface) 0%, var(--color-saffron-tint) 100%);
+  border: 1px solid var(--color-saffron-border);
+  border-radius: var(--radius-xl);
+  padding: 2rem;
+  margin-bottom: 2rem;
+}
+
+.planner-title {
+  margin: 0.45rem 0 0.35rem;
+  font-size: var(--font-size-2xl);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.planner-sub {
+  margin: 0 0 1.25rem;
+  font-size: var(--font-size-sm);
+  color: var(--color-ink-muted);
+  max-width: 640px;
+}
+
+.planner-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1.25rem;
+}
+
+.planner-form-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+.planner-section {
+  margin-bottom: 2.5rem;
+}
+
+.planner-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.planner-section-title {
+  margin: 0;
+  font-size: var(--font-size-xl);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.planner-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.25rem;
+}
+
+.planner-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  transition: box-shadow var(--transition-normal), border-color var(--transition-fast);
+}
+
+.planner-card:hover {
+  box-shadow: var(--shadow-hover);
+}
+
+.planner-card.is-picked {
+  border-color: var(--color-teal);
+  box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.16);
+}
+
+.planner-card-media {
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  background: var(--color-bg-muted);
+}
+
+.planner-card-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.planner-card-body {
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  flex: 1;
+}
+
+.planner-card-footer {
+  margin-top: auto;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--color-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.planner-bar {
+  position: relative;
+  margin-bottom: 2rem;
+  background: var(--color-ink);
+  color: #ffffff;
+  border-radius: var(--radius-xl);
+  padding: 1rem 1.35rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1rem;
+  box-shadow: var(--shadow-sm);
+}
+
+@media (max-width: 1024px) {
+  .planner-form-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .planner-grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .planner-hero {
+    padding: 1.25rem;
+  }
+  .planner-form-grid,
+  .planner-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}

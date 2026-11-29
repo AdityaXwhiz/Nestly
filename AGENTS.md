@@ -30,6 +30,11 @@ Read the relevant sections before working on any step.
 4. Real AWS is deferred until step 13. Until then, code against local equivalents using
    the real AWS SDKs and endpoint environment variables, so switching later is config only.
 5. Never hardcode keys. Use .env (gitignored) and keep .env.example up to date.
+6. Also allowed (free libraries in client / E2E tests): `lucide-react`, `react-day-picker`,
+   `embla-carousel-react`, `leaflet` and `react-leaflet` (OpenStreetMap tiles, attribution shown),
+   `@fontsource/inter`, `date-fns`, and Playwright for end-to-end tests.
+7. Images must be royalty-free (Unsplash or Pexels licenses) with a `CREDITS` file; never copy
+   another company's logos, icons, fonts or images.
 
 ## 4. Learning mode (I am learning while building)
 For every step:
@@ -48,6 +53,8 @@ For every step:
    message. Do not commit for me.
 3. If the docs are ambiguous, or an open decision (D-1 to D-5 in the BRD) blocks you,
    ask me. Do not guess.
+4. A step is only done when its tests pass, `verify:invariants` passes where relevant, lint and
+   build pass, and docs/README notes are updated.
 
 ## 6. Correctness and security
 1. Money is stored as integer minor units.
@@ -72,5 +79,11 @@ For every step:
 11. Media upload + search
 12. React client
 13. AWS deployment, observability, k6 load tests
+14A. Cancellation and refunds
+14B. Admin moderation and audit logging
+14C. Reviews
+7b. Events and packages
+F0-F4. Frontend overhaul
+15. Final docs
 
-Do not jump ahead of the step I specify.
+Work only on the step I name.

@@ -3,14 +3,25 @@ import { openSearchClient } from '../../infrastructure/opensearch/client.js';
 import {
   getPropertiesIndexAlias,
   getServicesIndexAlias,
+  buildPropertySearchDoc,
+  buildServiceSearchDoc,
 } from '../../infrastructure/opensearch/mappings.js';
 import { propertiesService } from '../../modules/properties/service.js';
 import { propertiesRepository } from '../../modules/properties/repository.js';
 import { propertyImagesRepository } from '../../modules/properties/imagesRepository.js';
 import { formatImage } from '../../modules/properties/imagesService.js';
 import { servicesRepository } from '../../modules/services/repository.js';
+import { serviceImagesRepository } from '../../modules/services/imagesRepository.js';
+import { formatServiceImage } from '../../modules/services/imagesService.js';
+import { providersService } from '../../modules/providers/service.js';
 import { logger } from '../../middleware/requestLogger.js';
 import { env } from '../../config/env.js';
+
+function isIgnoredVersionOrNotFound(err, allowNotFound = false) {
+  const status = err.meta?.statusCode || err.statusCode;
+  if (allowNotFound && status === 404) return true;
+  return status === 409 || Boolean(err.message?.includes('version_conflict_engine_exception'));
+}
 
 export function createSearchIndexConsumer({
   queueUrl = env.SQS_QUEUE_URL_SEARCH_INDEX,
@@ -23,60 +34,62 @@ export function createSearchIndexConsumer({
   return createConsumer({
     name: 'search-index',
     queueUrl,
-    useProcessedEvents: false, // OpenSearch external versioning handles idempotency and ordering
+    useProcessedEvents: false,
     handler: async (envelope) => {
       const { eventType, aggregateId } = envelope;
 
-      // 1. Property catalog events
+      if (!client) {
+        logger.debug({ eventType, aggregateId }, 'OpenSearch disabled; skipping search-index event and acking');
+        return;
+      }
+
       if (eventType.startsWith('property.')) {
         const property = await propertiesService.findPropertyInternal(aggregateId);
 
-        // If hard-deleted from DB, delete from OpenSearch index
-        if (!property) {
-          logger.info({ propertyId: aggregateId }, 'Property not found in DB; deleting from search index');
+        if (!property || property.status === 'SUSPENDED' || property.status === 'DELETED') {
+          logger.info(
+            { propertyId: aggregateId, status: property?.status || 'MISSING' },
+            'Property absent/suspended/deleted; removing from search index',
+          );
           try {
             await client.delete({
               index: propertiesAlias,
               id: aggregateId,
+              ...(property?.version ? { version: Number(property.version), version_type: 'external_gte' } : {}),
             });
           } catch (err) {
-            if (err.meta?.statusCode === 404 || err.statusCode === 404) {
-              // Document already gone
-              return;
-            }
+            if (isIgnoredVersionOrNotFound(err, true)) return;
             throw err;
           }
           return;
         }
 
-        // Fetch amenities and cover image
         const [amenityMap, imageRows] = await Promise.all([
           propertiesRepository.getAmenitiesByPropertyIds([property.id]),
           propertyImagesRepository.listReadyByPropertyId(property.id),
         ]);
 
         const amenities = amenityMap.get(property.id) || [];
-        const coverImageUrl = imageRows[0] ? formatImage(imageRows[0]).url : null;
-
-        // Build document representation (Change #1: Index every record with status and version)
-        const doc = {
-          id: property.id,
-          host_id: property.host_id,
-          title: property.title,
-          description: property.description,
-          location: property.location,
-          capacity: Number(property.capacity),
-          pricing_minor: Number(property.pricing_minor),
-          currency: property.currency,
-          status: property.status,
+        const formattedImages = imageRows.map(formatImage);
+        const cover = formattedImages.find((img) => img.is_cover) || formattedImages[0] || null;
+        const coverImageUrl = cover ? cover.url : null;
+        const coverImageSrcset = cover ? cover.srcset || null : null;
+        const imageUrls = formattedImages.map((img) => img.url);
+        const imageMeta = formattedImages.map((img) => ({
+          url: img.url,
+          srcset: img.srcset || null,
+          width: img.width || 960,
+          height: img.height || 640,
+          is_cover: Boolean(img.is_cover),
+        }));
+        const doc = buildPropertySearchDoc(property, {
           amenities,
-          cover_image_url: coverImageUrl,
-          version: Number(property.version || 1),
-          created_at: property.created_at,
-          updated_at: property.updated_at,
-        };
+          coverImageUrl,
+          coverImageSrcset,
+          imageUrls,
+          imageMeta,
+        });
 
-        // Upsert with external_gte versioning (Change #4 & #11)
         try {
           await client.index({
             index: propertiesAlias,
@@ -87,12 +100,7 @@ export function createSearchIndexConsumer({
           });
           logger.debug({ propertyId: property.id, version: doc.version }, 'Property indexed in OpenSearch');
         } catch (err) {
-          // Stale write (version <= existing document version): safely ignore (Change #11)
-          if (
-            err.meta?.statusCode === 409 ||
-            err.statusCode === 409 ||
-            err.message?.includes('version_conflict_engine_exception')
-          ) {
+          if (isIgnoredVersionOrNotFound(err, false)) {
             logger.info(
               { propertyId: property.id, version: doc.version },
               'Stale index write ignored due to existing higher/equal document version (409)',
@@ -104,46 +112,53 @@ export function createSearchIndexConsumer({
         return;
       }
 
-      // 2. Service catalog events
       if (eventType.startsWith('service.')) {
         const service = await servicesRepository.findById(aggregateId);
 
-        // If hard-deleted from DB, delete from OpenSearch index
-        if (!service) {
-          logger.info({ serviceId: aggregateId }, 'Service not found in DB; deleting from search index');
+        if (!service || service.status === 'SUSPENDED' || service.status === 'DELETED') {
+          logger.info(
+            { serviceId: aggregateId, status: service?.status || 'MISSING' },
+            'Service absent/suspended/deleted; removing from search index',
+          );
           try {
             await client.delete({
               index: servicesAlias,
               id: aggregateId,
+              ...(service?.version ? { version: Number(service.version), version_type: 'external_gte' } : {}),
             });
           } catch (err) {
-            if (err.meta?.statusCode === 404 || err.statusCode === 404) {
-              return;
-            }
+            if (isIgnoredVersionOrNotFound(err, true)) return;
             throw err;
           }
           return;
         }
 
-        // Build document representation (Change #1: Index every record with status and version)
-        const doc = {
-          id: service.id,
-          provider_id: service.provider_id,
-          title: service.title,
-          description: service.description,
-          category: service.category,
-          kind: service.kind,
-          price_minor: Number(service.price_minor),
-          currency: service.currency,
-          duration_minutes: service.duration_minutes ? Number(service.duration_minutes) : null,
-          capacity: service.capacity ? Number(service.capacity) : null,
-          status: service.status,
-          version: Number(service.version || 1),
-          created_at: service.created_at,
-          updated_at: service.updated_at,
-        };
+        const [imageRows, providerMap] = await Promise.all([
+          serviceImagesRepository.listReadyByServiceId(service.id),
+          providersService.getProvidersByIds([service.provider_id]).catch(() => new Map()),
+        ]);
+        const provider = providerMap.get(service.provider_id) || null;
+        const formattedImages = imageRows.map(formatServiceImage);
+        const cover = formattedImages.find((img) => img.is_cover) || formattedImages[0] || null;
+        const coverImageUrl = cover ? cover.url : null;
+        const coverImageSrcset = cover ? cover.srcset || null : null;
+        const imageUrls = formattedImages.map((img) => img.url);
+        const imageMeta = formattedImages.map((img) => ({
+          url: img.url,
+          srcset: img.srcset || null,
+          width: img.width || 960,
+          height: img.height || 640,
+          is_cover: Boolean(img.is_cover),
+        }));
+        const doc = buildServiceSearchDoc(service, {
+          coverImageUrl,
+          coverImageSrcset,
+          imageUrls,
+          imageMeta,
+          providerBusinessName: provider?.business_name || null,
+          providerAvatarUrl: provider?.avatar_url || null,
+        });
 
-        // Upsert with external_gte versioning (Change #4 & #11)
         try {
           await client.index({
             index: servicesAlias,
@@ -154,11 +169,7 @@ export function createSearchIndexConsumer({
           });
           logger.debug({ serviceId: service.id, version: doc.version }, 'Service indexed in OpenSearch');
         } catch (err) {
-          if (
-            err.meta?.statusCode === 409 ||
-            err.statusCode === 409 ||
-            err.message?.includes('version_conflict_engine_exception')
-          ) {
+          if (isIgnoredVersionOrNotFound(err, false)) {
             logger.info(
               { serviceId: service.id, version: doc.version },
               'Stale index write ignored due to existing higher/equal document version (409)',
@@ -170,7 +181,6 @@ export function createSearchIndexConsumer({
         return;
       }
 
-      // 3. Unknown or unsupported event type: log and ack (Requirement 4)
       logger.warn({ eventType, aggregateId }, 'Search index consumer: unknown event type; skipping and acking');
     },
   });

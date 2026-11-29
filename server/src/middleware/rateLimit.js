@@ -2,6 +2,18 @@ import { redis } from '../infrastructure/redis.js';
 import { env } from '../config/env.js';
 import { AppError } from '../errors/AppError.js';
 
+const testMaxOverrides = new Map();
+
+export function setRateLimitTestOverride(scope, max) {
+  if (process.env.NODE_ENV === 'test') {
+    testMaxOverrides.set(scope, max);
+  }
+}
+
+export function clearRateLimitTestOverrides() {
+  testMaxOverrides.clear();
+}
+
 /**
  * Redis counter-based rate limiting middleware.
  * Uses the Redis key pattern: rate:{scope}:{window} (scoped by client IP).
@@ -15,11 +27,16 @@ import { AppError } from '../errors/AppError.js';
 export function rateLimit(options = {}) {
   const scope = options.scope || 'auth';
   const defaultMax = env.NODE_ENV === 'test' ? 1000 : env.RATE_LIMIT_AUTH_MAX;
-  const max = options.max !== undefined ? options.max : defaultMax;
+  const configuredMax = options.max !== undefined ? options.max : defaultMax;
   const windowSec = options.windowSec || env.RATE_LIMIT_AUTH_WINDOW_SEC;
 
   return async (req, res, next) => {
-    const ip = req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
+    const max =
+      process.env.NODE_ENV === 'test' && testMaxOverrides.has(scope)
+        ? testMaxOverrides.get(scope)
+        : configuredMax;
+    // Express resolves req.ip safely according to `app.set('trust proxy', ...)`
+    const ip = req.ip || req.socket?.remoteAddress || '127.0.0.1';
     const currentEpochSec = Math.floor(Date.now() / 1000);
     const window = Math.floor(currentEpochSec / windowSec);
     const key = `rate:${scope}:${ip}:${window}`;

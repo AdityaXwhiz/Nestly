@@ -80,6 +80,7 @@ describe('Step 11B: OpenSearch Search Engine Test Suite', () => {
         email,
         password,
         role,
+        full_name: 'Test User',
       });
       assert.equal(regRes.status, 201, `Failed to register ${role}`);
       userId = regRes.body.user.id;
@@ -555,20 +556,21 @@ describe('Step 11B: OpenSearch Search Engine Test Suite', () => {
 
       await publishOutbox();
 
-      // Wait until document is indexed in OpenSearch
+      // Wait until document is indexed in OpenSearch and refreshed for search queries
       await waitFor(async () => {
-        await openSearchClient.indices.refresh({ index: TEST_PROPERTIES_ALIAS });
         const directDoc = await openSearchClient
           .get({
             index: TEST_PROPERTIES_ALIAS,
             id: prop.id,
           })
           .catch(() => null);
-        return directDoc?.body?._source ? directDoc : null;
+        if (!directDoc?.body?._source) return null;
+        await openSearchClient.indices.refresh({ index: TEST_PROPERTIES_ALIAS });
+        return directDoc;
       });
 
       // Search endpoint returns indicative: true
-      const searchRes = await request(app).get('/api/v1/search/properties?location=udaipur');
+      const searchRes = await request(app).get('/api/v1/search/properties?q=Lakeside&location=udaipur&limit=50');
       assert.equal(searchRes.status, 200);
       assert.equal(searchRes.body.indicative, true);
       assert.ok(searchRes.body.properties.some((p) => p.id === prop.id));

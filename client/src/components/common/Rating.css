@@ -1,0 +1,29 @@
+.rating-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: var(--font-size-sm);
+  color: var(--color-ink);
+  white-space: nowrap;
+}
+
+.rating-star {
+  color: var(--color-ink);
+  fill: var(--color-ink);
+  flex-shrink: 0;
+}
+
+.rating-value {
+  font-weight: 600;
+}
+
+.rating-count {
+  color: var(--color-ink-muted);
+  font-weight: 400;
+}
+
+.rating-new {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--color-teal);
+}

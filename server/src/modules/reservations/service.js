@@ -3,6 +3,7 @@ import { servicesRepository } from '../services/repository.js';
 import { outboxRepository } from '../outbox/repository.js';
 import { withTx, db } from '../../infrastructure/postgres.js';
 import { acquire, release } from '../../infrastructure/redis/lock.js';
+import { reservationsTotal } from '../../infrastructure/metrics/index.js';
 import { env } from '../../config/env.js';
 import { AppError } from '../../errors/AppError.js';
 
@@ -45,6 +46,7 @@ export const reservationsService = {
         const existing = await reservationsRepository.findActiveByOrderItemId(item.order_item_id, db);
         if (existing) return existing;
       }
+      reservationsTotal.inc({ outcome: 'conflict' });
       throw new AppError(
         'RESOURCE_BUSY',
         409,
@@ -64,6 +66,9 @@ export const reservationsService = {
 
       // 1. Expire stale holds for this resource and give back capacity for capacity services
       const staleHolds = await reservationsRepository.expireStaleHolds(item.resource_id, tx);
+      if (staleHolds.length > 0) {
+        reservationsTotal.inc({ outcome: 'expired' }, staleHolds.length);
+      }
       for (const stale of staleHolds) {
         if (!stale.is_exclusive && stale.slot) {
           await reservationsRepository.decrementCapacity(
@@ -171,6 +176,7 @@ export const reservationsService = {
         tx,
       );
 
+      reservationsTotal.inc({ outcome: 'held' });
       return reservation;
     });
     } catch (err) {
@@ -179,6 +185,9 @@ export const reservationsService = {
         if (existing) {
           return existing;
         }
+      }
+      if (err.code === 'RESOURCE_CONFLICT') {
+        reservationsTotal.inc({ outcome: 'conflict' });
       }
       throw err;
     } finally {
@@ -213,6 +222,7 @@ export const reservationsService = {
         tx,
       );
 
+      reservationsTotal.inc({ outcome: 'confirmed' });
       return confirmed;
     };
 
@@ -254,6 +264,7 @@ export const reservationsService = {
           },
           tx,
         );
+        reservationsTotal.inc({ outcome: 'released' });
         return row;
       }
 
@@ -300,6 +311,7 @@ export const reservationsService = {
           tx,
         );
         confirmedList.push(confirmed);
+        reservationsTotal.inc({ outcome: 'confirmed' });
       }
       return confirmedList;
     };
@@ -341,6 +353,7 @@ export const reservationsService = {
             tx,
           );
           releasedList.push(row);
+          reservationsTotal.inc({ outcome: 'released' });
         }
       }
       return releasedList;
@@ -390,6 +403,10 @@ export const reservationsService = {
         );
       }
 
+      if (expiredRows.length > 0) {
+        reservationsTotal.inc({ outcome: 'expired' }, expiredRows.length);
+      }
+
       return expiredRows;
     };
 
@@ -397,5 +414,33 @@ export const reservationsService = {
       return execute(externalTx);
     }
     return withTx(execute);
+  },
+
+  async getServiceSlotAvailability(serviceId, slot) {
+    return reservationsRepository.findServiceSlotCapacity(serviceId, slot);
+  },
+
+  async listActivePropertyWindow(propertyId, from, to, client = undefined) {
+    return reservationsRepository.listActivePropertyWindow(propertyId, from, to, client);
+  },
+
+  async hasOverlappingPropertyReservation(propertyId, from, to, client = undefined) {
+    return reservationsRepository.hasOverlappingPropertyReservation(propertyId, from, to, client);
+  },
+
+  async listOverlappingReservedPropertyIds(propertyIds, fromIso, toIso, client = undefined) {
+    return reservationsRepository.listOverlappingReservedPropertyIds(propertyIds, fromIso, toIso, client);
+  },
+
+  async listActiveExclusiveServiceReservationsWindow(serviceIds, fromIso, toIso, client = undefined) {
+    return reservationsRepository.listActiveExclusiveServiceReservationsWindow(serviceIds, fromIso, toIso, client);
+  },
+
+  async listActiveCapacityUsageByServiceAndSlots(serviceIds, fromDate, toDate, client = undefined) {
+    return reservationsRepository.listActiveCapacityUsageByServiceAndSlots(serviceIds, fromDate, toDate, client);
+  },
+
+  async listServiceCapacityRowsInRange(serviceIds, fromDate, toDate, client = undefined) {
+    return reservationsRepository.listServiceCapacityRowsInRange(serviceIds, fromDate, toDate, client);
   },
 };

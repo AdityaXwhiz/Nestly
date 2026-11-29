@@ -1,0 +1,131 @@
+.carousel-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.carousel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.carousel-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.carousel-title {
+  margin: 0;
+  font-size: var(--font-size-xl);
+  font-weight: 600;
+  color: var(--color-ink);
+  line-height: 1.25;
+}
+
+.carousel-title-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--color-ink);
+  text-decoration: none;
+}
+
+.carousel-title-link:hover {
+  color: var(--color-teal);
+  text-decoration: none;
+}
+
+.carousel-subtitle {
+  margin: 0.25rem 0 0;
+  font-size: var(--font-size-sm);
+  color: var(--color-ink-muted);
+}
+
+.carousel-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.carousel-arrow-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast),
+    box-shadow var(--transition-fast), opacity var(--transition-fast);
+}
+
+.carousel-arrow-btn:hover:not(:disabled) {
+  border-color: var(--color-ink);
+  box-shadow: var(--shadow-sm);
+}
+
+.carousel-arrow-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.carousel-viewport {
+  overflow: hidden;
+  margin-inline: -6px;
+  padding: 6px 6px 14px;
+}
+
+.carousel-viewport:focus-visible {
+  outline: 2px solid var(--color-teal);
+  outline-offset: 4px;
+  border-radius: var(--radius-lg);
+}
+
+.carousel-track {
+  display: flex;
+  gap: 1.15rem;
+}
+
+.carousel-slide {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+/* Responsive slide widths */
+.carousel-slides-city .carousel-slide {
+  width: 210px;
+}
+
+.carousel-slides-venue .carousel-slide {
+  width: 272px;
+}
+
+.carousel-slides-package .carousel-slide {
+  width: 320px;
+}
+
+@media (max-width: 640px) {
+  .carousel-title {
+    font-size: var(--font-size-lg);
+  }
+
+  .carousel-slides-city .carousel-slide {
+    width: 176px;
+  }
+
+  .carousel-slides-venue .carousel-slide {
+    width: 256px;
+  }
+
+  .carousel-slides-package .carousel-slide {
+    width: 280px;
+  }
+}

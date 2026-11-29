@@ -8,6 +8,7 @@ export class FakePaymentProvider {
     this.refunds = new Map(); // idempotencyKey -> refund
     this.webhookEvents = [];
     this.shouldThrowOnRefund = false;
+    this.shouldFailRefundPermanently = false;
   }
 
   reset() {
@@ -16,6 +17,7 @@ export class FakePaymentProvider {
     this.refunds.clear();
     this.webhookEvents = [];
     this.shouldThrowOnRefund = false;
+    this.shouldFailRefundPermanently = false;
   }
 
   async createCharge({ amount_minor, currency, idempotencyKey, reference, metadata = {} }) {
@@ -63,6 +65,13 @@ export class FakePaymentProvider {
   }
 
   async refund({ chargeRef, amount_minor, idempotencyKey }) {
+    if (this.shouldFailRefundPermanently) {
+      const err = new Error('Refund permanently declined by card network');
+      err.statusCode = 422;
+      err.permanent = true;
+      throw err;
+    }
+
     if (this.shouldThrowOnRefund) {
       throw new Error('Provider refund gateway unavailable');
     }
@@ -78,17 +87,27 @@ export class FakePaymentProvider {
       throw err;
     }
 
+    const refundAmount = amount_minor !== undefined ? Number(amount_minor) : Number(charge.amount_minor);
+    const alreadyRefunded = Number(charge.refunded_amount_minor || 0);
+    if (refundAmount <= 0 || alreadyRefunded + refundAmount > Number(charge.amount_minor)) {
+      const err = new Error('Refund amount invalid or exceeds original charge');
+      err.statusCode = 422;
+      err.permanent = true;
+      throw err;
+    }
+
     const refund = {
       refund_reference: `ref_${crypto.randomUUID()}`,
       charge_reference: chargeRef,
-      amount_minor: amount_minor || charge.amount_minor,
+      amount_minor: refundAmount,
       idempotency_key: idempotencyKey,
       status: 'REFUNDED',
       created_at: new Date().toISOString(),
     };
 
     this.refunds.set(idempotencyKey, refund);
-    charge.status = 'REFUNDED';
+    charge.refunded_amount_minor = alreadyRefunded + refundAmount;
+    charge.status = charge.refunded_amount_minor === Number(charge.amount_minor) ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
     return refund;
   }
 

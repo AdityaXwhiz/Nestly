@@ -1,13 +1,36 @@
+import { Link } from 'react-router-dom';
+import { Button } from './Button.jsx';
 import './EmptyState.css';
 
-/**
- * Text-only empty state component (Change #10: Restrained, no icons or illustrations).
- */
-export function EmptyState({ title, description, children, className = '' }) {
+export function EmptyState({
+  title,
+  description,
+  actionLabel = null,
+  onAction = null,
+  actionTo = null,
+  headingLevel = 'h2',
+  children,
+  className = '',
+}) {
+  const Heading = headingLevel;
   return (
     <div className={`empty-state ${className}`.trim()} role="status">
-      {title && <h3 className="empty-state-title">{title}</h3>}
+      {title && <Heading className="empty-state-title">{title}</Heading>}
       {description && <p className="empty-state-description">{description}</p>}
+      {actionLabel && actionTo && (
+        <div style={{ marginTop: '1rem' }}>
+          <Link to={actionTo} className="btn btn-teal">
+            {actionLabel}
+          </Link>
+        </div>
+      )}
+      {actionLabel && onAction && !actionTo && (
+        <div style={{ marginTop: '1rem' }}>
+          <Button variant="teal" onClick={onAction}>
+            {actionLabel}
+          </Button>
+        </div>
+      )}
       {children}
     </div>
   );

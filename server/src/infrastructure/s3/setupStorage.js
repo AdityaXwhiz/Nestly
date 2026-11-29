@@ -54,17 +54,21 @@ export async function setupStorage({
     }
   }
 
-  // 3. Set Bucket Policy: Public read ONLY on properties/*, NO ListBucket (Change #1)
-  console.log(`[storage:setup] Applying public read policy strictly for properties/*...`);
+  // 3. Set Bucket Policy: Public read ONLY on properties/*, services/*, and avatars/*; NO ListBucket (Change #1)
+  console.log(`[storage:setup] Applying public read policy strictly for properties/*, services/*, and avatars/*...`);
   const policy = {
     Version: '2012-10-17',
     Statement: [
       {
-        Sid: 'PublicReadPropertyImages',
+        Sid: 'PublicReadListingImages',
         Effect: 'Allow',
         Principal: '*',
         Action: ['s3:GetObject'],
-        Resource: [`arn:aws:s3:::${bucketName}/properties/*`],
+        Resource: [
+          `arn:aws:s3:::${bucketName}/properties/*`,
+          `arn:aws:s3:::${bucketName}/services/*`,
+          `arn:aws:s3:::${bucketName}/avatars/*`,
+        ],
       },
     ],
   };
@@ -75,7 +79,7 @@ export async function setupStorage({
       Policy: JSON.stringify(policy),
     }),
   );
-  console.log(`[storage:setup] Bucket policy applied. Private prefix: uploads/pending/*, Public prefix: properties/*`);
+  console.log(`[storage:setup] Bucket policy applied. Private prefix: uploads/pending/*, Public prefixes: properties/*, services/*, avatars/*`);
 }
 
 // Direct script execution

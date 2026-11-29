@@ -1,0 +1,85 @@
+.admin-page {
+  padding-top: 2rem;
+  padding-bottom: 4.5rem;
+}
+
+.admin-subtabs {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 1rem;
+}
+
+.admin-filter-bar {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.4fr) repeat(2, minmax(160px, 0.8fr));
+  gap: 0.75rem;
+  margin-bottom: 1.15rem;
+}
+
+.audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.audit-row {
+  padding: 0.95rem 1.1rem;
+  border-radius: var(--radius-lg);
+  background: var(--color-canvas);
+  border: 1px solid var(--color-line);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.audit-row-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.audit-reason {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--color-ink);
+}
+
+.audit-meta {
+  display: flex;
+  gap: 1rem;
+  flex-wrap: wrap;
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  color: var(--color-ink-muted);
+}
+
+.audit-diff {
+  margin-top: 0.25rem;
+  font-size: var(--font-size-xs);
+}
+
+.audit-diff summary {
+  cursor: pointer;
+  color: var(--color-teal);
+  font-weight: 600;
+}
+
+.audit-diff pre {
+  margin: 0.5rem 0 0;
+  padding: 0.75rem;
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  overflow-x: auto;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+@media (max-width: 768px) {
+  .admin-filter-bar {
+    grid-template-columns: 1fr;
+  }
+}

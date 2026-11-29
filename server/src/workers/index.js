@@ -1,4 +1,6 @@
+import fs from 'node:fs/promises';
 import { withTx, pool } from '../infrastructure/postgres.js';
+import { redis } from '../infrastructure/redis.js';
 import { publishOutbox } from '../modules/outbox/publisher.js';
 import { outboxRepository } from '../modules/outbox/repository.js';
 import { sagaOrchestrator } from '../modules/orders/saga.js';
@@ -6,12 +8,19 @@ import { reservationsService } from '../modules/reservations/service.js';
 import { paymentsService } from '../modules/payments/service.js';
 import { notificationsService } from '../modules/notifications/service.js';
 import { propertyImagesService } from '../modules/properties/imagesService.js';
+import { serviceImagesService } from '../modules/services/imagesService.js';
 import { monitorDlqs } from '../infrastructure/sqs/dlqTool.js';
 import { createNotificationConsumer } from './consumers/notificationConsumer.js';
 import { createProviderActionConsumer } from './consumers/providerActionConsumer.js';
 import { createAnalyticsConsumer } from './consumers/analyticsConsumer.js';
 import { createSearchIndexConsumer } from './consumers/searchIndexConsumer.js';
 import { ensureAliasesExist } from '../infrastructure/opensearch/setupIndices.js';
+import { startMetricsServer } from '../infrastructure/metrics/server.js';
+import { collectSchedulerGauges } from '../infrastructure/metrics/collector.js';
+import {
+  workerSchedulerTickDurationSeconds,
+  workerSchedulerSkippedTotal,
+} from '../infrastructure/metrics/index.js';
 import { logger } from '../middleware/requestLogger.js';
 import { env } from '../config/env.js';
 
@@ -23,6 +32,7 @@ export const ADVISORY_LOCK_PAYMENT_RECONCILER = 1004;
 export const ADVISORY_LOCK_CLEANUP = 1005;
 export const ADVISORY_LOCK_NOTIFICATION_RETRY = 1006;
 export const ADVISORY_LOCK_DLQ_MONITOR = 1007;
+export const ADVISORY_LOCK_REFUND_RETRY = 1008;
 
 /**
  * Execute a scheduler tick protected by a transaction-level advisory lock.
@@ -33,30 +43,61 @@ export const ADVISORY_LOCK_DLQ_MONITOR = 1007;
  *   batches are small, and ticks enforce a max duration (Change #4).
  */
 export async function runSchedulerTick(lockId, taskName, taskFn) {
-  return withTx(async (tx) => {
-    const res = await tx.query('SELECT pg_try_advisory_xact_lock($1) AS locked;', [lockId]);
-    const acquired = res.rows[0]?.locked;
+  const startNs = process.hrtime.bigint();
+  try {
+    return await withTx(async (tx) => {
+      const res = await tx.query('SELECT pg_try_advisory_xact_lock($1) AS locked;', [lockId]);
+      const acquired = res.rows[0]?.locked;
 
-    if (!acquired) {
-      logger.debug({ taskName }, 'Advisory lock busy; tick skipped by this worker');
-      return { skipped: true, reason: 'LOCK_BUSY' };
-    }
+      if (!acquired) {
+        workerSchedulerSkippedTotal.inc({ task: taskName });
+        logger.debug({ taskName }, 'Advisory lock busy; tick skipped by this worker');
+        return { skipped: true, reason: 'LOCK_BUSY' };
+      }
 
-    const result = await taskFn(tx);
-    return { skipped: false, result };
-  });
+      const result = await taskFn(tx);
+      return { skipped: false, result };
+    });
+  } finally {
+    const durationSec = Number(process.hrtime.bigint() - startNs) / 1e9;
+    workerSchedulerTickDurationSeconds.observe({ task: taskName }, durationSec);
+  }
 }
 
 /**
  * 1. Outbox publisher tick (role: publisher)
+ * Drains up to 10 consecutive batches per tick (bounded by 4s budget) so sudden booking
+ * spikes drain promptly instead of stalling at a single fixed batch per interval.
  */
 export async function runOutboxTick(client = null) {
+  const batchSize = env.OUTBOX_BATCH_SIZE;
+  const maxBatches = 10;
+  const startedAt = Date.now();
+
+  const drainBatches = async (tx) => {
+    let totalPublished = 0;
+    let totalFailed = 0;
+    const allResults = [];
+
+    for (let i = 0; i < maxBatches; i += 1) {
+      const res = await publishOutbox({ batchSize, client: tx });
+      totalPublished += res.publishedCount || 0;
+      totalFailed += res.failedCount || 0;
+      if (Array.isArray(res.results)) {
+        allResults.push(...res.results);
+      }
+      if ((res.publishedCount || 0) < batchSize || Date.now() - startedAt > 4000) {
+        break;
+      }
+    }
+
+    return { publishedCount: totalPublished, failedCount: totalFailed, results: allResults };
+  };
+
   if (client) {
-    return publishOutbox({ client });
+    return drainBatches(client);
   }
-  return runSchedulerTick(ADVISORY_LOCK_OUTBOX, 'outbox_publisher', (tx) =>
-    publishOutbox({ client: tx }),
-  );
+  return runSchedulerTick(ADVISORY_LOCK_OUTBOX, 'outbox_publisher', (tx) => drainBatches(tx));
 }
 
 /**
@@ -136,13 +177,18 @@ export async function runCleanupTick(
   const executeCleanup = async (tx) => {
     const expiredKeysDeleted = await paymentsService.deleteExpiredIdempotencyKeys(tx);
     const oldOutboxDeleted = await outboxRepository.deleteOldPublished(retentionDays, tx);
-    const orphanedImagesDeleted = await propertyImagesService.sweepOrphanedPendingImages({
-      olderThanHours: orphanedImageHours,
-    });
+    const [propOrphansDeleted, serviceOrphansDeleted] = await Promise.all([
+      propertyImagesService.sweepOrphanedPendingImages({
+        olderThanHours: orphanedImageHours,
+      }),
+      serviceImagesService.sweepOrphanedPendingImages({
+        olderThanHours: orphanedImageHours,
+      }),
+    ]);
     return {
       expiredKeysDeleted,
       oldOutboxDeleted,
-      orphanedImagesDeleted,
+      orphanedImagesDeleted: propOrphansDeleted + serviceOrphansDeleted,
     };
   };
 
@@ -159,6 +205,17 @@ export async function runCleanupTick(
 export async function runDlqMonitorTick({ maxAgeSeconds = 300 } = {}) {
   return runSchedulerTick(ADVISORY_LOCK_DLQ_MONITOR, 'dlq_monitor', async () => {
     return monitorDlqs({ maxAgeSeconds });
+  });
+}
+
+/**
+ * 8. Refund retry tick (role: schedulers, Step 14A)
+ * Retries refunds stuck in PENDING and completes CANCELLING orders when done.
+ * Advisory lock used as mutex.
+ */
+export async function runRefundRetryTick({ batchSize = 20, maxDurationMs = 8000 } = {}) {
+  return runSchedulerTick(ADVISORY_LOCK_REFUND_RETRY, 'refund_retry', async () => {
+    return paymentsService.retryPendingRefunds({ batchSize, maxDurationMs });
   });
 }
 
@@ -183,19 +240,31 @@ export function parseWorkerRoles(rolesInput = env.WORKER_ROLES) {
  */
 export function startWorker({
   roles = env.WORKER_ROLES,
-  outboxIntervalMs = 5000,
+  outboxIntervalMs = env.OUTBOX_POLL_INTERVAL_MS,
   sagaIntervalMs = 60000,
   holdSweeperIntervalMs = 30000,
   reconcilerIntervalMs = 30000,
   notificationRetryIntervalMs = 60000,
   cleanupIntervalMs = 300000,
   dlqMonitorIntervalMs = 60000,
+  refundRetryIntervalMs = 30000,
+  collectorIntervalMs = 10000,
   consumerOptions = {},
   closePoolOnStop = false,
+  heartbeatFile = env.NODE_ENV !== 'test' ? '/tmp/worker-heartbeat' : null,
+  metricsPort = env.NODE_ENV !== 'test' ? env.WORKER_METRICS_PORT : null,
 } = {}) {
   const enabledRoles = parseWorkerRoles(roles);
   const intervals = [];
   const consumers = [];
+  let metricsServer = null;
+
+  if (metricsPort) {
+    metricsServer = startMetricsServer({
+      port: metricsPort,
+      label: `worker:${[...enabledRoles].join(',')}`,
+    });
+  }
 
   logger.info(
     { roles: [...enabledRoles] },
@@ -229,6 +298,9 @@ export function startWorker({
     runCleanupTick().catch((err) => logger.error({ err: err.message }, 'Cleanup tick error'));
     runDlqMonitorTick().catch((err) =>
       logger.error({ err: err.message }, 'DLQ monitor tick error'),
+    );
+    runRefundRetryTick().catch((err) =>
+      logger.error({ err: err.message }, 'Refund retry tick error'),
     );
 
     intervals.push(
@@ -276,6 +348,26 @@ export function startWorker({
         );
       }, dlqMonitorIntervalMs),
     );
+
+    intervals.push(
+      setInterval(() => {
+        runRefundRetryTick().catch((err) =>
+          logger.error({ err: err.message }, 'Refund retry tick error'),
+        );
+      }, refundRetryIntervalMs),
+    );
+
+    // Periodic collector gauges run ONLY in schedulers role (Changes #2 & #3)
+    collectSchedulerGauges().catch((err) =>
+      logger.warn({ err: err.message }, 'Scheduler metrics collector error'),
+    );
+    const collectorTimer = setInterval(() => {
+      collectSchedulerGauges().catch((err) =>
+        logger.warn({ err: err.message }, 'Scheduler metrics collector error'),
+      );
+    }, collectorIntervalMs);
+    collectorTimer.unref();
+    intervals.push(collectorTimer);
   }
 
   // Role 3: Notification Consumer
@@ -309,6 +401,22 @@ export function startWorker({
     consumers.push(searchConsumer);
   }
 
+  // Heartbeat loop for container healthchecks (verifies DB connectivity)
+  if (heartbeatFile) {
+    const writeHeartbeat = async () => {
+      try {
+        await pool.query('SELECT 1');
+        await fs.writeFile(heartbeatFile, String(Date.now()), 'utf8');
+      } catch (err) {
+        logger.warn({ err: err.message }, 'Worker heartbeat check failed');
+      }
+    };
+    writeHeartbeat();
+    const hbTimer = setInterval(writeHeartbeat, 10000);
+    hbTimer.unref();
+    intervals.push(hbTimer);
+  }
+
   let stopped = false;
 
   const stop = async ({ exitProcess = false } = {}) => {
@@ -316,14 +424,37 @@ export function startWorker({
     stopped = true;
     logger.info('Shutting down Nestly Worker...');
 
+    const forceTimer = exitProcess
+      ? setTimeout(() => {
+          logger.error('Worker graceful shutdown timed out after 20s; forcing exit');
+          process.exit(1);
+        }, 20000).unref()
+      : null;
+
     for (const timer of intervals) {
       clearInterval(timer);
     }
 
+    if (heartbeatFile) {
+      await fs.unlink(heartbeatFile).catch(() => {});
+    }
+
     await Promise.allSettled(consumers.map((c) => c.stop()));
 
+    if (metricsServer?.close) {
+      await new Promise((resolve) => metricsServer.close(() => resolve()));
+      metricsServer.closeIdleConnections?.();
+    }
+
     if (closePoolOnStop || exitProcess) {
-      await pool.end().catch(() => {});
+      await Promise.allSettled([
+        pool.end().catch(() => {}),
+        redis.status !== 'end' ? redis.quit().catch(() => {}) : Promise.resolve(),
+      ]);
+    }
+
+    if (forceTimer) {
+      clearTimeout(forceTimer);
     }
     if (exitProcess) {
       process.exit(0);

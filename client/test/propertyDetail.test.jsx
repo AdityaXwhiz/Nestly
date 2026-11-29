@@ -60,7 +60,7 @@ describe('PropertyDetail Component', () => {
       expect(screen.getByText('Emerald Lakeside Villa')).toBeInTheDocument();
     });
 
-    expect(screen.getByText('Udaipur')).toBeInTheDocument();
+    expect(screen.getAllByText('Udaipur').length).toBeGreaterThan(0);
     expect(screen.getByText('20 guests')).toBeInTheDocument();
     expect(screen.getByText(/₹\s?45,000/)).toBeInTheDocument();
     expect(screen.getByText(/About this property/i)).toBeInTheDocument();
@@ -88,7 +88,7 @@ describe('PropertyDetail Component', () => {
 
   it('checks availability and shows conflicts when ranges overlap', async () => {
     vi.spyOn(propertiesApi, 'getPropertyById').mockResolvedValueOnce(mockProperty);
-    vi.spyOn(propertiesApi, 'getPropertyAvailability').mockResolvedValueOnce({
+    vi.spyOn(propertiesApi, 'getPropertyAvailability').mockResolvedValue({
       property_id: 'prop-xyz',
       indicative: true,
       window: { from: '2026-12-01T00:00:00.000Z', to: '2026-12-05T23:59:59.999Z' },

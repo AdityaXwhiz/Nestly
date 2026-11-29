@@ -38,6 +38,7 @@ describe('Auth & RBAC Test Suite', () => {
           email: `  ${email.toUpperCase()}  `, // Test trim & lowercase
           password: 'Password123!',
           role: 'CUSTOMER',
+          full_name: 'Test Customer',
         });
 
       assert.equal(res.status, 201);
@@ -54,14 +55,14 @@ describe('Auth & RBAC Test Suite', () => {
       const email = uniqueEmail();
       const first = await request(app)
         .post('/api/v1/auth/register')
-        .send({ email, password: 'Password123!', role: 'CUSTOMER' });
+        .send({ email, password: 'Password123!', role: 'CUSTOMER', full_name: 'Test Customer' });
 
       assert.equal(first.status, 201);
       createdUserIds.push(first.body.user.id);
 
       const duplicate = await request(app)
         .post('/api/v1/auth/register')
-        .send({ email, password: 'Password123!', role: 'CUSTOMER' });
+        .send({ email, password: 'Password123!', role: 'CUSTOMER', full_name: 'Test Customer' });
 
       assert.equal(duplicate.status, 409);
       assert.equal(duplicate.body.error.code, 'EMAIL_TAKEN');
@@ -75,6 +76,7 @@ describe('Auth & RBAC Test Suite', () => {
           email: uniqueEmail(),
           password: 'Password123!',
           role: 'ADMIN',
+          full_name: 'Test Admin',
         });
 
       assert.equal(res.status, 400);
@@ -88,6 +90,7 @@ describe('Auth & RBAC Test Suite', () => {
           email: uniqueEmail(),
           password: 'short',
           role: 'CUSTOMER',
+          full_name: 'Test Customer',
         });
 
       assert.equal(res.status, 400);
@@ -101,6 +104,7 @@ describe('Auth & RBAC Test Suite', () => {
           email: uniqueEmail(),
           password: 'a'.repeat(73),
           role: 'CUSTOMER',
+          full_name: 'Test Customer',
         });
 
       assert.equal(res.status, 400);
@@ -114,6 +118,7 @@ describe('Auth & RBAC Test Suite', () => {
           email: 'not-an-email',
           password: 'Password123!',
           role: 'CUSTOMER',
+          full_name: 'Test Customer',
         });
 
       assert.equal(res.status, 400);
@@ -127,6 +132,7 @@ describe('Auth & RBAC Test Suite', () => {
           email: uniqueEmail(),
           password: 'Password123!',
           role: 'CUSTOMER',
+          full_name: 'Test Customer',
           extraField: 'malicious_input',
         });
 
@@ -143,7 +149,7 @@ describe('Auth & RBAC Test Suite', () => {
       registeredEmail = uniqueEmail();
       const res = await request(app)
         .post('/api/v1/auth/register')
-        .send({ email: registeredEmail, password, role: 'CUSTOMER' });
+        .send({ email: registeredEmail, password, role: 'CUSTOMER', full_name: 'Test Customer' });
       createdUserIds.push(res.body.user.id);
     });
 
@@ -195,7 +201,7 @@ describe('Auth & RBAC Test Suite', () => {
       const email = uniqueEmail();
       const reg = await request(app)
         .post('/api/v1/auth/register')
-        .send({ email, password: 'Password123!', role: 'CUSTOMER' });
+        .send({ email, password: 'Password123!', role: 'CUSTOMER', full_name: 'Test Customer' });
       userId = reg.body.user.id;
       createdUserIds.push(userId);
 
@@ -262,7 +268,7 @@ describe('Auth & RBAC Test Suite', () => {
       const customerEmail = uniqueEmail();
       const cReg = await request(app)
         .post('/api/v1/auth/register')
-        .send({ email: customerEmail, password: 'Password123!', role: 'CUSTOMER' });
+        .send({ email: customerEmail, password: 'Password123!', role: 'CUSTOMER', full_name: 'Test Customer' });
       createdUserIds.push(cReg.body.user.id);
       const cLogin = await request(app)
         .post('/api/v1/auth/login')
@@ -273,7 +279,7 @@ describe('Auth & RBAC Test Suite', () => {
       const hostEmail = uniqueEmail();
       const hReg = await request(app)
         .post('/api/v1/auth/register')
-        .send({ email: hostEmail, password: 'Password123!', role: 'HOST' });
+        .send({ email: hostEmail, password: 'Password123!', role: 'HOST', full_name: 'Test Host' });
       createdUserIds.push(hReg.body.user.id);
       const hLogin = await request(app)
         .post('/api/v1/auth/login')

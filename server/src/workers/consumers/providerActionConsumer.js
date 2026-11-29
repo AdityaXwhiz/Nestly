@@ -16,7 +16,7 @@ import { logger } from '../../middleware/requestLogger.js';
 export async function handleProviderActionMessage(envelope, { tx } = {}) {
   const { eventId, eventType, aggregateId, payload = {} } = envelope;
 
-  if (eventType !== 'order.confirmed') {
+  if (eventType !== 'order.confirmed' && eventType !== 'order.cancelled') {
     logger.warn(
       { eventId, eventType, aggregateId },
       'Provider-action worker: unsupported eventType; logging and acking',
@@ -35,6 +35,18 @@ export async function handleProviderActionMessage(envelope, { tx } = {}) {
     return { status: 'ignored_missing_entity', createdCount: 0 };
   }
 
+  if (eventType === 'order.cancelled') {
+    const cancelledRows = await providersService.cancelActionsByOrderId(order.id, tx);
+    return {
+      status: 'processed',
+      createdCount: 0,
+      cancelledCount: cancelledRows.length,
+    };
+  }
+
+  // If cancellation was already initiated/completed before late order.confirmed arrived,
+  // record items directly in CANCELLED status rather than leaving PENDING fulfilment tasks.
+  const actionStatus = ['CANCELLING', 'CANCELLED'].includes(order.status) ? 'CANCELLED' : 'PENDING';
   let createdCount = 0;
 
   for (const item of order.items || []) {
@@ -69,6 +81,7 @@ export async function handleProviderActionMessage(envelope, { tx } = {}) {
         resourceType: item.resource_type,
         resourceId: item.resource_id,
         action: 'FULFIL_ITEM',
+        status: actionStatus,
         payload: {
           title: item.title,
           quantity: item.quantity,

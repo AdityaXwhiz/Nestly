@@ -1,0 +1,98 @@
+/* Nestly Frontend V2 Design Tokens */
+:root {
+  /* Palette */
+  --color-ink: #1B2430;
+  --color-ink-muted: #4A5565;
+  --color-ink-soft: #5C6773; /* WCAG AA darkened from #7B8794 (5.76:1 on #FFFFFF) */
+  --color-line: #E8E4DE;
+  --color-canvas: #FBFAF8;
+  --color-surface: #FFFFFF;
+
+  /* Brand Teal (wordmark, navigation, links, active states) */
+  --color-teal: #0F766E;
+  --color-teal-hover: #0B5F58;
+  --color-teal-tint: #E8F5F2;
+
+  /* Action Coral (Search, Reserve, Book, Pay) */
+  --color-coral: #C93A52;
+  --color-coral-hover: #B02F46;
+  --color-coral-tint: #FDECEF;
+
+  /* Services Highlight Saffron (Nestly's USP) */
+  --color-saffron: #F2B544;
+  --color-saffron-tint: #FFF6E0;
+  --color-saffron-border: #E5C170;
+
+  /* Semantic */
+  --color-success: #1E7F4F;
+  --color-success-tint: #E9F7F0;
+  --color-warning: #946113; /* WCAG AA darkened from #B7791F (5.28:1 on #FFFFFF) */
+  --color-warning-on-tint: #8C580B;
+  --color-warning-tint: #FFF6E0;
+  --color-danger: #B42318;
+  --color-danger-tint: #FDECEB;
+
+  /* Typography — Inter scale: 14, 16, 20, 24, 32, 44 */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-size-xs: 0.75rem;    /* 12px micro labels/badges */
+  --font-size-sm: 0.875rem;   /* 14px */
+  --font-size-base: 1rem;     /* 16px */
+  --font-size-lg: 1.25rem;    /* 20px */
+  --font-size-xl: 1.5rem;     /* 24px */
+  --font-size-2xl: 2rem;      /* 32px */
+  --font-size-3xl: 2.75rem;   /* 44px */
+
+  /* Spacing */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
+
+  /* Shape & Elevation (12px card radius, soft shadow on hover only) */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-full: 9999px;
+
+  --shadow-none: none;
+  --shadow-sm: 0 1px 2px rgba(27, 36, 48, 0.06);
+  --shadow-hover: 0 8px 24px rgba(27, 36, 48, 0.10);
+  --shadow-popover: 0 12px 32px rgba(27, 36, 48, 0.14);
+  --shadow-modal: 0 20px 48px rgba(27, 36, 48, 0.20);
+
+  /* Layout */
+  --max-width-container: 1320px;
+  --header-height: 76px;
+  --bottom-nav-height: 64px;
+
+  /* Motion (subtle only, disabled under prefers-reduced-motion) */
+  --transition-fast: 150ms cubic-bezier(0.2, 0, 0, 1);
+  --transition-normal: 220ms cubic-bezier(0.2, 0, 0, 1);
+
+  /* Legacy aliases so pre-V2 routes inherit the V2 palette seamlessly */
+  --color-bg-page: var(--color-canvas);
+  --color-bg-surface: var(--color-surface);
+  --color-bg-muted: #F4F1EC;
+  --color-text-primary: var(--color-ink);
+  --color-text-secondary: var(--color-ink-muted);
+  --color-text-muted: var(--color-ink-soft);
+  --color-border-subtle: var(--color-line);
+  --color-border-strong: #D6D0C7;
+  --color-primary: var(--color-teal);
+  --color-primary-hover: var(--color-teal-hover);
+  --color-primary-soft: var(--color-teal-tint);
+  --color-accent: var(--color-coral);
+  --color-accent-soft: var(--color-coral-tint);
+  --color-error: var(--color-danger);
+  --color-error-soft: var(--color-danger-tint);
+  --color-success-soft: var(--color-success-tint);
+  --color-warning-soft: var(--color-warning-tint);
+  --shadow-md: var(--shadow-hover);
+}
